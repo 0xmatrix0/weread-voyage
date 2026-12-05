@@ -21,7 +21,7 @@
     ].join(",");
     var labels = {
         bookshelf: ["书架", "書架", "返回书架", "返回書架", "回到书架", "我的书架", "bookshelf", "back to bookshelf", "library"],
-        contents: ["目录", "目錄", "章节目录", "目录列表", "table of contents", "contents"],
+        contents: ["目录", "目錄", "章节", "章節", "章节目录", "目录列表", "table of contents", "contents"],
         previous: ["上一页", "上一頁", "上页", "上頁", "前一页", "previous page", "prev page"],
         next: ["下一页", "下一頁", "下页", "下頁", "后一页", "next page"],
         font: ["字体", "字體", "字号", "字体设置", "font", "font size"],
@@ -30,6 +30,8 @@
     };
     var actions = ["bookshelf", "contents", "previous", "next", "font", "notes", "highlights"];
     var discoveryInterval = 1500;
+    var visualMarker = "data-weread-voyage-visual";
+    var adapterSequence = 0;
 
     function attr(element, name) {
         return element.getAttribute(name) || "";
@@ -68,11 +70,23 @@
         return element && document.documentElement.contains(element);
     }
 
-    function displayed(element, until) {
-        while (element && element.nodeType === 1 && element !== until) {
+    function covered(element, hidden) {
+        var i;
+        for (i = 0; hidden && i < hidden.length; i += 1) {
+            if (hidden[i].element.contains(element)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    function displayed(element, hidden) {
+        while (element && element.nodeType === 1) {
             var style = computed(element);
             if (attr(element, "aria-hidden") === "true" || element.hasAttribute("hidden") ||
-                    style.display === "none" || style.visibility === "hidden" || style.visibility === "collapse") {
+                    style.display === "none" ||
+                    ((style.visibility === "hidden" || style.visibility === "collapse") &&
+                    !covered(element, hidden))) {
                 return false;
             }
             element = element.parentNode;
@@ -80,8 +94,8 @@
         return true;
     }
 
-    function visible(element) {
-        if (!displayed(element)) {
+    function visible(element, hidden) {
+        if (!displayed(element, hidden)) {
             return false;
         }
         var bounds = rect(element);
@@ -193,7 +207,7 @@
             !!controls.previous && !!controls.next;
     }
 
-    function findControls(bar, ownHidden) {
+    function findControls(bar, hidden) {
         var controls = {};
         var ambiguous = {};
         var elements = bar.getElementsByTagName("*");
@@ -206,7 +220,7 @@
         for (i = 0; i < elements.length; i += 1) {
             var element = elements[i];
             var name = controlLabel(element);
-            if (!name || !displayed(element, ownHidden ? bar : null) || (!ownHidden && !visible(element))) {
+            if (!name || !visible(element, hidden)) {
                 continue;
             }
             // Prefer the actual actionable ancestor, but a label with delegated
@@ -281,8 +295,8 @@
                 }
             }
             if (element && element !== document.body && element !== document.documentElement) {
-                var bounds = element === hiddenBar ? null : bottomBounds(document, element);
-                if (bounds || element === hiddenBar) {
+                var bounds = bottomBounds(document, element);
+                if (bounds) {
                     nodes.push({bar: element, bounds: bounds, source: source});
                 }
             }
@@ -327,7 +341,7 @@
         return parent === child;
     }
 
-    function findToolbar(document, hiddenBar, hiddenBounds, summary) {
+    function findToolbar(document, hiddenBar, hidden, summary) {
         summary.candidateGroups = 0;
         summary.matchedControls = 0;
         var path = document.location && (document.location.pathname || document.location.href);
@@ -341,11 +355,11 @@
         var i;
         for (i = 0; i < nodes.length; i += 1) {
             var element = nodes[i].bar;
-            var bounds = element === hiddenBar ? hiddenBounds : nodes[i].bounds;
+            var bounds = nodes[i].bounds;
             if (!bounds) {
                 continue;
             }
-            var controls = findControls(element, element === hiddenBar);
+            var controls = findControls(element, hidden);
             if (!controls) {
                 continue;
             }
@@ -372,81 +386,131 @@
         return found;
     }
 
-    function lengthInPixels(value) {
-        var match = /^(-?\d+(?:\.\d+)?)px$/.exec(value || "");
-        return match ? Number(match[1]) : 0;
-    }
-
-    function readingRegion(bar, bounds, size) {
-        var current = bar;
-        var best = null;
-        var bestScore = 0;
-        var geometric = null;
-        var geometricAmbiguous = false;
-        while (current.parentNode && current.parentNode.nodeType === 1) {
-            var siblings = current.parentNode.children;
+    function directLabel(element) {
+        var text = "";
+        var children = element.childNodes;
+        if (children) {
             var i;
-            for (i = 0; i < siblings.length; i += 1) {
-                var sibling = siblings[i];
-                if (sibling === current || !visible(sibling)) {
-                    continue;
-                }
-                var name = attr(sibling, "id") + " " + attr(sibling, "class");
-                var area = rect(sibling);
-                var style = computed(sibling);
-                var bottom = area.bottom - lengthInPixels(style.paddingBottom);
-                if (area.height < size.height / 3 || area.width < size.width / 2 ||
-                        area.top >= bounds.top || bottom < bounds.top - Math.max(5, bounds.height / 5)) {
-                    continue;
-                }
-                var semantic = tag(sibling) === "main" || tag(sibling) === "article" ||
-                    /(reader|reading|content|paper|chapter|book.?page)/i.test(name);
-                if (!semantic) {
-                    // Some Kindle pages use unlabelled layout divs. A unique large,
-                    // adjacent sibling may be tested by fold's geometric verification.
-                    if (/^(div|section|table|iframe|canvas)$/.test(tag(sibling)) &&
-                            area.top <= size.height / 3 &&
-                            (Math.abs(bottom - bounds.top) <= Math.max(5, bounds.height / 5) ||
-                            bottom >= bounds.bottom - Math.max(5, bounds.height / 5))) {
-                        if (geometric && geometric !== sibling) {
-                            geometricAmbiguous = true;
+            for (i = 0; i < children.length; i += 1) {
+                if (children[i].nodeType === 3) {
+                    var value = children[i].nodeValue || "";
+                    if (/\S/.test(value)) {
+                        if (value.length > 48 - text.length) {
+                            return null;
                         }
-                        geometric = sibling;
+                        text += value;
                     }
-                    continue;
-                }
-                // Prefer a reading area whose edge is limited by the toolbar.
-                var score = area.width * area.height;
-                if (Math.abs(bottom - bounds.top) <= Math.max(5, bounds.height / 5)) {
-                    score += size.width * size.height;
-                }
-                if (score > bestScore) {
-                    bestScore = score;
-                    best = sibling;
                 }
             }
-            current = current.parentNode;
+        } else if (!element.children.length) {
+            text = element.textContent || "";
         }
-        return best || (!geometricAmbiguous ? geometric : null);
-    }
-
-    function usableBottom(element) {
-        return rect(element).bottom - lengthInPixels(computed(element).paddingBottom);
-    }
-
-    function nearHeight(value, height) {
-        return Math.abs(lengthInPixels(value) - height) <= 2;
-    }
-
-    function resize(document) {
-        var view = document.defaultView;
-        try {
-            var event = document.createEvent("UIEvents");
-            event.initUIEvent("resize", false, false, view, 0);
-            view.dispatchEvent(event);
-        } catch (ignored) {
-            // A real window resize is still handled by the website.
+        if (!/\S/.test(text)) {
+            return "";
         }
+        return text.length <= 48 ? actionName(text) : null;
+    }
+
+    function simpleVisualNode(element) {
+        var style = computed(element);
+        var role = attr(element, "role");
+        return (!style.backgroundImage || style.backgroundImage === "none") &&
+            !/^(dialog|alertdialog|menu|listbox)$/.test(role) &&
+            attr(element, "aria-modal") !== "true" &&
+            !element.isContentEditable && !element.hasAttribute("contenteditable");
+    }
+
+    function inside(bounds, outer, tolerance) {
+        return bounds.left >= outer.left - tolerance && bounds.right <= outer.right + tolerance &&
+            bounds.top >= outer.top - tolerance && bounds.bottom <= outer.bottom + tolerance;
+    }
+
+    function sameGeometry(first, second) {
+        return Math.abs(first.top - second.top) <= 0.5 && Math.abs(first.bottom - second.bottom) <= 0.5 &&
+            Math.abs(first.left - second.left) <= 0.5 && Math.abs(first.right - second.right) <= 0.5;
+    }
+
+    function isolatedControl(element, action, barBounds) {
+        var bounds = rect(element);
+        if (bounds.width <= 0 || bounds.height <= 0 || bounds.width > barBounds.width / 2 ||
+                !inside(bounds, barBounds, 6)) {
+            return false;
+        }
+        var descendants = element.getElementsByTagName("*");
+        if (descendants.length > 24) {
+            return false;
+        }
+        var i;
+        for (i = -1; i < descendants.length; i += 1) {
+            var node = i === -1 ? element : descendants[i];
+            var kind = tag(node);
+            // Drawing layers, images, frames and any non-control subtree are
+            // never eligible for a visual modification.
+            if (!/^(button|a|input|div|span|td|li|label|b|strong|p|em|i|font|br)$/.test(kind) ||
+                    (kind === "input" && !/^(button|submit)$/.test((node.type || "").toLowerCase())) ||
+                    !simpleVisualNode(node)) {
+                return false;
+            }
+            var label = directLabel(node);
+            var identified = controlLabel(node);
+            if ((label !== "" && label !== action) || (identified && identified !== action)) {
+                return false;
+            }
+            var nodeBounds = rect(node);
+            if (nodeBounds.width > 0 && nodeBounds.height > 0 && !inside(nodeBounds, bounds, 6)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    function pureToolbar(bar, targets) {
+        var descendants = bar.getElementsByTagName("*");
+        var i;
+        for (i = -1; i < descendants.length; i += 1) {
+            var element = i === -1 ? bar : descendants[i];
+            if (covered(element, targets)) {
+                continue;
+            }
+            // Outside individual tool slots, allow only empty grouping elements.
+            // A canvas or actual content anywhere in the group preserves the
+            // entire official toolbar, even though its controls can be invoked.
+            if (!/^(footer|nav|div|span|section|table|tbody|thead|tfoot|tr|td|ul|ol|li)$/.test(tag(element)) ||
+                    directLabel(element) !== "" || !simpleVisualNode(element)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    function visualTargets(bar, controls) {
+        var bounds = rect(bar);
+        var targets = [];
+        var i;
+        for (i = 0; i < actions.length; i += 1) {
+            var action = actions[i];
+            var element = controls[action];
+            if (!element) {
+                continue;
+            }
+            if (element === bar || !isolatedControl(element, action, bounds)) {
+                return null;
+            }
+            // Hide the complete isolated hit target rather than just its label.
+            // This also prevents an invisible div/span button being tapped.
+            while (element.parentNode && element.parentNode !== bar &&
+                    bar.contains(element.parentNode) && isolatedControl(element.parentNode, action, bounds)) {
+                element = element.parentNode;
+            }
+            var j;
+            for (j = 0; j < targets.length; j += 1) {
+                if (targets[j].element.contains(element) || element.contains(targets[j].element)) {
+                    return null;
+                }
+            }
+            targets.push({element: element, action: action});
+        }
+        return pureToolbar(bar, targets) ? targets : null;
     }
 
     function editable(element) {
@@ -508,140 +572,139 @@
         var controls = null;
         var recognition = "none";
         var scanSummary = {candidateGroups: 0, matchedControls: 0};
-        var readingArea = null;
         var hiddenBar = null;
-        var hiddenBounds = null;
-        var hiddenSignature = null;
-        var hiddenRegion = null;
-        var hiddenViewport = null;
         var route = "";
         var patches = [];
-        var requestedVisible = false;
-        var collapseAfter = 0;
+        var markerPrefix = String(Date.now()) + "-" + (++adapterSequence) + "-";
+        var markerRevision = 0;
+        // This is a user preference for the whole adapter session, independent
+        // of whether the current page's controls can safely be hidden.
+        var originalLayout = options.originalLayout === true;
         var failedBar = null;
-        var failedGeometry = "";
         var lastDiscovery = null;
         var reason = "unrecognized-toolbar";
         var priorStatus = "";
         var refreshing = false;
         var disposed = false;
 
-        function signature(element) {
-            return [attr(element, "class"), attr(element, "id"), attr(element, "aria-hidden"),
-                element.hasAttribute("hidden")].join("\n");
-        }
-
         function localRoute() {
             return document.location ? document.location.href : "";
         }
 
-        function patch(element, property, value) {
-            var style = element.style;
-            patches.push({
-                element: element,
-                property: property,
-                value: style.getPropertyValue(property),
-                priority: style.getPropertyPriority(property),
-                applied: value
-            });
-            style.setProperty(property, value, "important");
+        function restoreControl(entry, element) {
+                var style = element.style;
+                // Preserve a new style set by the website while we were hiding
+                // this control. Never change layout or another CSS property.
+                if (style.getPropertyValue("visibility") === "hidden" &&
+                        style.getPropertyPriority("visibility") === "important") {
+                    if (entry.value) {
+                        style.setProperty("visibility", entry.value, entry.priority);
+                    } else {
+                        style.removeProperty("visibility");
+                    }
+                }
+                if (attr(element, visualMarker) === entry.marker) {
+                    element.removeAttribute(visualMarker);
+                }
         }
 
         function restore() {
-            var changed = patches.length > 0;
             while (patches.length) {
                 var entry = patches.pop();
-                var style = entry.element.style;
-                // The site's own new inline style wins if it changed while folded.
-                if (style.getPropertyValue(entry.property) === entry.applied &&
-                        style.getPropertyPriority(entry.property) === "important") {
-                    if (entry.value) {
-                        style.setProperty(entry.property, entry.value, entry.priority);
-                    } else {
-                        style.removeProperty(entry.property);
+                // A site's replacement toolbar can be cloned from its old DOM,
+                // including our inline visibility. Restore those copies too.
+                var copies = document.querySelectorAll("[" + visualMarker + "='" + entry.marker + "']");
+                var i;
+                for (i = 0; i < copies.length; i += 1) {
+                    if (copies[i] !== entry.element) {
+                        restoreControl(entry, copies[i]);
                     }
                 }
+                restoreControl(entry, entry.element);
             }
             hiddenBar = null;
-            hiddenBounds = null;
-            hiddenSignature = null;
-            hiddenRegion = null;
-            hiddenViewport = null;
-            if (changed) {
-                resize(document);
-            }
         }
 
-        function stillFolded() {
-            var size = viewport(document);
-            if (!hiddenBar || !isInDocument(document, hiddenBar) ||
-                    signature(hiddenBar) !== hiddenSignature || !displayed(hiddenBar.parentNode) ||
-                    size.width !== hiddenViewport.width || size.height !== hiddenViewport.height ||
-                    !isInDocument(document, hiddenRegion) || !visible(hiddenRegion) ||
-                    usableBottom(hiddenRegion) < hiddenBounds.bottom - Math.max(5, hiddenBounds.height / 5)) {
+        function hiddenVisually(element) {
+            if (computed(element).visibility !== "hidden") {
                 return false;
             }
+            var nodes = element.getElementsByTagName("*");
             var i;
-            for (i = 0; i < patches.length; i += 1) {
-                var entry = patches[i];
-                if (!isInDocument(document, entry.element) ||
-                        entry.element.style.getPropertyValue(entry.property) !== entry.applied ||
-                        entry.element.style.getPropertyPriority(entry.property) !== "important") {
+            for (i = 0; i < nodes.length; i += 1) {
+                if (computed(nodes[i]).visibility === "visible" && visible(nodes[i], patches)) {
                     return false;
                 }
             }
             return true;
         }
 
-        function fold(bar, bounds, region) {
-            var size = viewport(document);
-            var geometry = size.width + ":" + size.height + ":" + bounds.height + ":" +
-                (region ? usableBottom(region) : "none") + ":" + signature(bar);
-            if (failedBar === bar && failedGeometry === geometry) {
+        function stillHidden() {
+            if (!hiddenBar || !isInDocument(document, hiddenBar) ||
+                    !bottomBounds(document, hiddenBar) || !controls) {
                 return false;
             }
-            failedBar = bar;
-            failedGeometry = geometry;
-            if (!region) {
+            var targets = visualTargets(hiddenBar, controls);
+            if (!targets || targets.length !== patches.length) {
                 return false;
             }
-            var height = bounds.height;
-            var tolerance = Math.max(5, height / 5);
-            var before = usableBottom(region);
-            var beforeBounds = rect(region);
-            if (before <= bounds.top + tolerance) {
-                var current = region;
-                while (current && current.nodeType === 1) {
-                    var style = computed(current);
-                    if (nearHeight(style.paddingBottom, height)) {
-                        patch(current, "padding-bottom", "0px");
-                    }
-                    if (current === region && /^(absolute|fixed)$/.test(style.position) &&
-                            nearHeight(style.bottom, height)) {
-                        patch(current, "bottom", "0px");
-                    }
-                    current = current.parentNode;
+            var i;
+            for (i = 0; i < patches.length; i += 1) {
+                var entry = patches[i];
+                if (targets[i].element !== entry.element || !isInDocument(document, entry.element) ||
+                        entry.element.style.getPropertyValue("visibility") !== "hidden" ||
+                        entry.element.style.getPropertyPriority("visibility") !== "important" ||
+                        attr(entry.element, visualMarker) !== entry.marker ||
+                        !hiddenVisually(entry.element)) {
+                    return false;
                 }
             }
-            patch(bar, "display", "none");
-            resize(document);
-            // The reading area must already cover the toolbar's space or grow into it.
-            var after = usableBottom(region);
-            var afterBounds = rect(region);
-            if (!visible(region) || visible(bar) || after < bounds.bottom - tolerance ||
-                    Math.abs(beforeBounds.top - afterBounds.top) > tolerance ||
-                    Math.abs(beforeBounds.width - afterBounds.width) > tolerance ||
-                    (before <= bounds.top + tolerance && after < before + height - tolerance)) {
+            return true;
+        }
+
+        function hideControls(bar) {
+            failedBar = bar;
+            var targets = visualTargets(bar, controls);
+            if (!targets) {
+                return false;
+            }
+            var before = rect(bar);
+            var i;
+            for (i = 0; i < targets.length; i += 1) {
+                if (targets[i].element.hasAttribute(visualMarker)) {
+                    return false;
+                }
+            }
+            markerRevision += 1;
+            for (i = 0; i < targets.length; i += 1) {
+                var target = targets[i];
+                var style = target.element.style;
+                var marker = markerPrefix + markerRevision + "-" + i;
+                patches.push({
+                    element: target.element,
+                    value: style.getPropertyValue("visibility"),
+                    priority: style.getPropertyPriority("visibility"),
+                    bounds: rect(target.element),
+                    marker: marker
+                });
+                // visibility:hidden retains the site's layout and excludes
+                // the control from pointer hit-testing; DOM click still works.
+                target.element.setAttribute(visualMarker, marker);
+                style.setProperty("visibility", "hidden", "important");
+            }
+            for (i = 0; i < patches.length; i += 1) {
+                if (!hiddenVisually(patches[i].element) ||
+                        !sameGeometry(patches[i].bounds, rect(patches[i].element))) {
+                    restore();
+                    return false;
+                }
+            }
+            if (!sameGeometry(before, rect(bar))) {
                 restore();
                 return false;
             }
             hiddenBar = bar;
-            hiddenBounds = bounds;
-            hiddenSignature = signature(bar);
-            hiddenRegion = region;
-            hiddenViewport = size;
             failedBar = null;
-            failedGeometry = "";
             return true;
         }
 
@@ -649,18 +712,18 @@
             var state = {
                 recognized: !!toolbar,
                 toolbarVisible: !!toolbar && !hiddenBar && visible(toolbar),
+                originalLayout: originalLayout,
                 reason: reason,
                 recognition: recognition,
                 matchedControls: controls ? controlCount(controls) : scanSummary.matchedControls,
                 candidateGroups: scanSummary.candidateGroups,
                 canBookshelf: !!controls && !disabled(controls.bookshelf),
                 canContents: !!controls && !disabled(controls.contents),
-                canPageTurn: !!controls && !requestedVisible &&
-                    (!disabled(controls.previous) || !disabled(controls.next))
+                canPageTurn: !!controls && (!disabled(controls.previous) || !disabled(controls.next))
             };
-            var key = [state.recognized, state.toolbarVisible, state.reason,
-                state.recognition, state.matchedControls, state.candidateGroups, state.canBookshelf, state.canContents,
-                state.canPageTurn].join(":");
+            var key = [state.recognized, state.toolbarVisible, state.originalLayout, state.reason,
+                state.recognition, state.matchedControls, state.candidateGroups, state.canBookshelf,
+                state.canContents, state.canPageTurn].join(":");
             if (key !== priorStatus) {
                 priorStatus = key;
                 if (typeof options.onStatus === "function") {
@@ -678,15 +741,14 @@
             if (!toolbar || !controls || !isInDocument(document, toolbar)) {
                 return null;
             }
-            var bounds = toolbar === hiddenBar ? hiddenBounds : bottomBounds(document, toolbar);
+            var bounds = bottomBounds(document, toolbar);
             if (!bounds) {
                 return null;
             }
             var i;
             for (i = 0; i < actions.length; i += 1) {
                 var element = controls[actions[i]];
-                if (element && (!toolbar.contains(element) || !displayed(element, hiddenBar) ||
-                        (!hiddenBar && !visible(element)))) {
+                if (element && (!toolbar.contains(element) || !visible(element, patches))) {
                     return null;
                 }
             }
@@ -705,13 +767,10 @@
                     toolbar = null;
                     controls = null;
                     recognition = "none";
-                    readingArea = null;
-                    requestedVisible = false;
-                    collapseAfter = 0;
                     failedBar = null;
                     lastDiscovery = null;
                     route = currentRoute;
-                } else if (hiddenBar && !stillFolded()) {
+                } else if (hiddenBar && !stillHidden()) {
                     restore();
                     force = true;
                 }
@@ -721,52 +780,44 @@
                     now - lastDiscovery >= discoveryInterval || (!!toolbar && !candidate);
                 if (discovering) {
                     lastDiscovery = now;
-                    candidate = findToolbar(document, hiddenBar, hiddenBounds, scanSummary);
+                    candidate = findToolbar(document, hiddenBar, patches, scanSummary);
                 }
                 if (hiddenBar && (!candidate || hiddenBar !== candidate.bar)) {
                     restore();
-                    candidate = findToolbar(document, null, null, scanSummary);
+                    candidate = findToolbar(document, null, patches, scanSummary);
                 }
                 if (!candidate) {
+                    restore();
                     toolbar = null;
                     controls = null;
                     recognition = "none";
-                    readingArea = null;
-                    requestedVisible = false;
-                    collapseAfter = 0;
                     reason = "unrecognized-toolbar";
                     return status();
                 }
                 if (toolbar !== candidate.bar) {
-                    requestedVisible = false;
-                    collapseAfter = 0;
-                    readingArea = null;
+                    failedBar = null;
                 }
                 toolbar = candidate.bar;
                 controls = candidate.controls;
                 recognition = candidate.source;
-                if (discovering || (readingArea && (!isInDocument(document, readingArea) || !visible(readingArea)))) {
-                    readingArea = readingRegion(toolbar, candidate.bounds, viewport(document));
+                if (hiddenBar && discovering && !stillHidden()) {
+                    restore();
                 }
-                if (collapseAfter && now >= collapseAfter && !hasOverlay(document, toolbar)) {
-                    requestedVisible = false;
-                    collapseAfter = 0;
-                }
-                if (requestedVisible) {
+
+                if (originalLayout) {
                     restore();
                     reason = "toolbar-shown";
-                } else if (hiddenBar && !completeControls(controls)) {
+                } else if (!completeControls(controls)) {
                     restore();
                     reason = "controls-incomplete";
+                } else if (hasOverlay(document, toolbar)) {
+                    restore();
+                    reason = "page-interaction";
                 } else if (hiddenBar) {
                     reason = "toolbar-folded";
-                } else if (!completeControls(controls)) {
-                    reason = "controls-incomplete";
                 } else if (failedBar === toolbar && !discovering) {
                     reason = "layout-unconfirmed";
-                } else if (hasOverlay(document, toolbar)) {
-                    reason = "page-interaction";
-                } else if (fold(toolbar, candidate.bounds, readingArea)) {
+                } else if (hideControls(toolbar)) {
                     reason = "toolbar-folded";
                 } else {
                     reason = "layout-unconfirmed";
@@ -777,7 +828,6 @@
                 toolbar = null;
                 controls = null;
                 recognition = "none";
-                readingArea = null;
                 reason = "adapter-unavailable";
                 return status();
             } finally {
@@ -788,13 +838,12 @@
         function invoke(name) {
             refresh(true);
             try {
-                if (!controls || (requestedVisible && (name === "next" || name === "previous")) ||
-                        hasOverlay(document, toolbar)) {
+                if (!controls || hasOverlay(document, toolbar)) {
                     return false;
                 }
                 var element = controls[name];
                 if (!element || !isInDocument(document, element) || disabled(element) ||
-                        !displayed(element, hiddenBar)) {
+                        !visible(element, patches)) {
                     return false;
                 }
                 if (typeof element.click === "function") {
@@ -805,58 +854,43 @@
                         0, 0, 0, 0, false, false, false, false, 0, null);
                     element.dispatchEvent(event);
                 }
+                // A control may synchronously open a panel or replace its
+                // subtree. Revalidate owned visibility immediately.
+                refresh();
                 return true;
             } catch (ignored) {
                 return false;
             }
         }
 
-        function showToolbar() {
-            refresh(true);
-            if (!toolbar || hasOverlay(document, toolbar)) {
-                return false;
-            }
-            if (!hiddenBar && !requestedVisible) {
-                return visible(toolbar);
-            }
-            requestedVisible = true;
-            collapseAfter = 0;
+        function restoreOriginalLayout() {
+            originalLayout = true;
             restore();
-            reason = "toolbar-shown";
-            status();
-            return visible(toolbar);
+            if (!disposed) {
+                refresh();
+            }
+            return true;
         }
 
         function hideToolbar() {
             if (disposed) {
                 return false;
             }
-            requestedVisible = false;
-            collapseAfter = 0;
+            originalLayout = false;
             failedBar = null;
-            refresh();
+            refresh(true);
             return !!hiddenBar;
         }
 
-        function toolbarClick(event) {
-            if (!requestedVisible || !toolbar || !toolbar.contains(event.target)) {
-                return;
-            }
-            var element = event.target;
-            while (element && element !== toolbar && element.nodeType === 1) {
-                if ((clickable(element) || controlLabel(element)) && !disabled(element)) {
-                    collapseAfter = Date.now() + 300;
-                    break;
-                }
-                element = element.parentNode;
-            }
-        }
-
-        document.addEventListener("click", toolbarClick, true);
         return {
             refresh: refresh,
             isReading: function () { return !disposed && !!toolbar; },
             isToolbarShown: function () { return !!toolbar && !hiddenBar && visible(toolbar); },
+            isOriginalLayout: function () { return originalLayout; },
+            restoreOriginalLayout: restoreOriginalLayout,
+            setOriginalLayout: function (enabled) {
+                return enabled ? restoreOriginalLayout() : hideToolbar();
+            },
             hasOverlay: function () {
                 try {
                     return disposed || hasOverlay(document, toolbar);
@@ -867,7 +901,7 @@
             canTurnPage: function () {
                 try {
                     refresh();
-                    return !disposed && !!controls && !requestedVisible && !hasOverlay(document, toolbar) &&
+                    return !disposed && !!controls && !hasOverlay(document, toolbar) &&
                         (!disabled(controls.previous) || !disabled(controls.next));
                 } catch (ignored) {
                     return false;
@@ -875,19 +909,17 @@
             },
             bookshelf: function () { return invoke("bookshelf"); },
             contents: function () { return invoke("contents"); },
-            showToolbar: showToolbar,
+            showToolbar: restoreOriginalLayout,
             hideToolbar: hideToolbar,
             turnPage: function (direction) {
                 return (direction === "next" || direction === "previous") && invoke(direction);
             },
             dispose: function () {
                 if (!disposed) {
-                    document.removeEventListener("click", toolbarClick, true);
                     restore();
                     toolbar = null;
                     controls = null;
                     recognition = "none";
-                    readingArea = null;
                     disposed = true;
                 }
             }

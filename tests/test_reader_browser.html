@@ -57,103 +57,204 @@
         return calls;
     }
     function node(id) { return document.getElementById(id); }
-    function shown(element) { return getComputedStyle(element).display !== 'none'; }
-    function bottom(element) { return element.getBoundingClientRect().bottom; }
-    record('flex reading area fills the released toolbar space and original actions work', () => {
+    function shown(element) {
+        return getComputedStyle(element).display !== 'none' && getComputedStyle(element).visibility === 'visible';
+    }
+    function geometry(element) {
+        const box = element.getBoundingClientRect();
+        return [box.left, box.top, box.right, box.bottom];
+    }
+    function sameGeometry(a, b) { return JSON.stringify(a) === JSON.stringify(b); }
+    function allShown(selector, expected) {
+        return Array.from(document.querySelectorAll(selector)).every(element => shown(element) === expected);
+    }
+
+    record('flex layout and original controls retain their exact geometry', () => {
         fixture();
         const area = node('reader-content');
-        const originalBottom = bottom(area);
+        const original = geometry(area);
         const bar = node('toolbar');
-        let shelf = 0, contents = 0;
+        const barGeometry = geometry(bar);
+        const toolbarStyle = bar.getAttribute('style');
+        let shelf = 0, contents = 0, turns = 0;
         node('shelf').onclick = () => { shelf += 1; };
         node('contents').onclick = () => { contents += 1; };
+        node('next').onclick = () => { turns += 1; };
         const reader = WereadReader.create(document);
-        check(reader.refresh().reason === 'toolbar-folded', 'flex toolbar should fold');
-        check(!shown(bar), 'toolbar should be hidden');
-        check(bottom(area) - originalBottom >= 49, 'flex area should fill toolbar space');
+        check(reader.refresh().reason === 'toolbar-folded', 'isolated controls should hide');
+        check(shown(bar) && allShown('footer > button', false), 'only tool controls should be hidden');
+        check(sameGeometry(original, geometry(area)) && sameGeometry(barGeometry, geometry(bar)), 'no reflow permitted');
+        check(bar.getAttribute('style') === toolbarStyle, 'toolbar container style must remain intact');
+        const buttonRect = node('next').getBoundingClientRect();
+        const hit = document.elementFromPoint((buttonRect.left + buttonRect.right) / 2,
+            (buttonRect.top + buttonRect.bottom) / 2);
+        check(!node('next').contains(hit), 'hidden control must not be a pointer hit target');
         check(reader.bookshelf() && shelf === 1, 'shelf button should fire once');
         check(reader.contents() && contents === 1, 'contents button should fire once');
-        reader.refresh();
-        check(shelf + contents === 2, 'refresh should not activate controls');
-        check(reader.showToolbar() && shown(bar), 'more should reveal the original toolbar');
-        check(bottom(area) === originalBottom, 'more should restore normal reading layout');
-        check(reader.hideToolbar(), 'close more should fold toolbar again');
+        check(reader.turnPage('next') && turns === 1, 'PagePress should work with hidden controls');
+        check(reader.showToolbar() && allShown('footer > button', true), 'more should reveal original controls');
+        check(reader.refresh().canPageTurn && reader.turnPage('next') && turns === 2, 'PagePress should work with the official toolbar');
+        check(reader.refresh().reason === 'toolbar-shown' && allShown('footer > button', true),
+            'next page must not hide the official toolbar');
+        check(reader.hideToolbar() && allShown('footer > button', false), 'explicit toggle can hide verified controls again');
         reader.dispose();
-        check(shown(bar) && bottom(area) === originalBottom, 'dispose should restore geometry');
+        check(allShown('footer > button', true), 'dispose should restore all controls');
+        check(sameGeometry(original, geometry(area)) && sameGeometry(barGeometry, geometry(bar)), 'dispose must retain original geometry');
     });
 
-    record('fixed reading area reflows and inline styles survive replacement and disposal', () => {
-        fixture('fixed', 'bottom: 50px;', 'display: flex !important;');
+    record('paginated text and canvas keep original lines, pixels, and boundaries without resize', () => {
+        fixture('fixed', 'bottom:50px;padding-bottom:0;');
+        const area = node('reader-content');
+        area.innerHTML = '<div id="page-first" style="position:absolute;top:16px;left:20px">合成测试首行</div>' +
+            '<canvas id="page-drawing" width="120" height="40" style="position:absolute;top:48px;left:20px"></canvas>' +
+            '<div id="page-last" style="position:absolute;bottom:12px;left:20px">合成测试末行</div>';
+        const first = node('page-first');
+        const last = node('page-last');
+        const canvas = node('page-drawing');
+        const context = canvas.getContext('2d');
+        context.fillStyle = '#385678';
+        context.fillRect(0, 0, 120, 40);
+        const pixels = Array.from(context.getImageData(4, 4, 1, 1).data);
+        const regionStyle = area.getAttribute('style');
+        const regionGeometry = geometry(area);
+        const firstGeometry = geometry(first);
+        const lastGeometry = geometry(last);
+        const canvasGeometry = geometry(canvas);
+        let resizeCount = 0;
+        // Model a page renderer that invalidates its cached rows and canvas on
+        // an unexpected resize. Such a resize must never be synthesized.
+        const invalidatingResize = () => {
+            resizeCount += 1;
+            first.style.visibility = 'hidden';
+            last.style.visibility = 'hidden';
+            context.clearRect(0, 0, 120, 40);
+        };
+        window.addEventListener('resize', invalidatingResize);
+        const observer = new MutationObserver(() => {});
+        observer.observe(area, {attributes: true, attributeFilter: ['style']});
+        const reader = WereadReader.create(document);
+        function checkPage() {
+            check(resizeCount === 0, 'adapter may not synthesize a resize');
+            check(observer.takeRecords().length === 0, 'adapter may not mutate reading-region styles');
+            check(area.getAttribute('style') === regionStyle, 'author layout styles must survive');
+            check(sameGeometry(regionGeometry, geometry(area)), 'reading area must retain pagination bounds');
+            check(shown(first) && shown(last), 'the first and last line must remain visible');
+            check(sameGeometry(firstGeometry, geometry(first)) && sameGeometry(lastGeometry, geometry(last)),
+                'line placement must remain unchanged');
+            check(last.getBoundingClientRect().bottom <= area.getBoundingClientRect().bottom,
+                'the final line must remain within the page boundary');
+            check(shown(canvas) && sameGeometry(canvasGeometry, geometry(canvas)), 'canvas placement must remain unchanged');
+            check(JSON.stringify(pixels) === JSON.stringify(Array.from(context.getImageData(4, 4, 1, 1).data)),
+                'canvas pixels must remain unchanged');
+        }
+        check(reader.refresh().reason === 'toolbar-folded', 'pure independent controls should hide');
+        checkPage();
+        check(reader.showToolbar(), 'original layout must be restorable');
+        checkPage();
+        check(reader.turnPage('next'), 'page action must remain available in original layout');
+        checkPage();
+        check(reader.hideToolbar(), 'visual hide must be reversible');
+        reader.dispose();
+        checkPage();
+        observer.disconnect();
+        window.removeEventListener('resize', invalidatingResize);
+    });
+
+    record('replaced cloned control DOM can be restored to its site styles unconditionally', () => {
+        fixture('fixed', 'bottom:50px;', 'display:flex !important;');
         const area = node('reader-content');
         const oldBar = node('toolbar');
+        node('previous').style.setProperty('visibility', 'visible', 'important');
         const reader = WereadReader.create(document);
-        check(reader.refresh().reason === 'toolbar-folded', 'fixed reading region should fold');
-        check(area.style.bottom === '0px' && bottom(area) === innerHeight, 'fixed region should fill viewport');
-        const newBar = oldBar.cloneNode(true);
-        newBar.style.setProperty('display', 'flex');
-        oldBar.parentNode.replaceChild(newBar, oldBar);
-        check(reader.refresh().reason === 'toolbar-folded', 'replaced toolbar should be discovered');
-        check(oldBar.style.display === 'flex' && oldBar.style.getPropertyPriority('display') === 'important',
-            'old detached toolbar should recover its prior style');
-        check(!shown(newBar), 'replacement should fold');
+        check(reader.refresh().reason === 'toolbar-folded', 'initial controls should hide');
+        const clone = oldBar.cloneNode(true);
+        oldBar.parentNode.replaceChild(clone, oldBar);
+        check(reader.restoreOriginalLayout(), 'restore should work even when previous nodes were detached');
+        check(allShown('footer > button', true), 'cloned toolbar must not inherit extension hiding');
+        check(clone.querySelector('#previous').style.visibility === 'visible' &&
+            clone.querySelector('#previous').style.getPropertyPriority('visibility') === 'important',
+            'original inline visibility and priority should be restored');
+        check(oldBar.querySelector('#next').style.visibility === '', 'detached control should restore too');
+        check(reader.refresh().reason === 'toolbar-shown', 'original preference must survive replacement');
+        check(reader.turnPage('next'), 'replacement remains usable');
+        check(area.style.bottom === '50px', 'original area bottom must never change');
         reader.dispose();
-        check(area.style.bottom === '50px', 'fixed region must restore its own inline bottom');
-        check(shown(newBar) && newBar.style.getPropertyPriority('display') === '', 'new toolbar style should survive');
     });
 
-    record('unconfirmed layout and ambiguous toolbars preserve the website UI', () => {
-        fixture('fixed no-reflow');
-        let reader = WereadReader.create(document);
-        check(reader.refresh().reason === 'layout-unconfirmed', 'fixed height cannot be safely increased');
-        check(shown(node('toolbar')), 'unconfirmed layout must retain toolbar');
-        reader.dispose();
-        fixture('fixed', 'bottom: 50px;');
+    record('ambiguous toolbars preserve the website UI', () => {
+        fixture('fixed', 'bottom:50px;');
         const cloned = node('toolbar').cloneNode(true);
         node('layout').appendChild(cloned);
-        reader = WereadReader.create(document);
+        const reader = WereadReader.create(document);
         check(!reader.refresh().recognized, 'ambiguous bars must remain unrecognized');
-        check(shown(node('toolbar')) && shown(cloned), 'both native controls should remain');
+        check(allShown('footer > button', true), 'both official tool groups should remain visible');
+        check(reader.restoreOriginalLayout(), 'unrecognized pages must permit recovery');
         reader.dispose();
     });
 
-    record('anonymous div/span control group with delegated clicks and a wrapper is detected', () => {
+    record('anonymous div/span group hides complete hit targets without hiding its wrappers', () => {
         const calls = anonymousFixture();
         const area = node('x-a');
         const bar = node('x-b');
-        const originalBottom = bottom(area);
+        const original = geometry(area);
+        const originalBar = geometry(bar);
         const reader = WereadReader.create(document);
         const state = reader.refresh();
         check(state.recognition === 'geometry' && state.matchedControls === 5, 'geometry should locate anonymous labels');
-        check(state.reason === 'toolbar-folded' && !shown(bar), 'the reserved outer wrapper should fold');
-        check(bottom(area) - originalBottom >= 49, 'anonymous reading area should reflow');
+        check(state.reason === 'toolbar-folded' && shown(bar) && allShown('#x-c > div', false),
+            'hide individual anonymous slots only');
+        check(sameGeometry(original, geometry(area)) && sameGeometry(originalBar, geometry(bar)), 'anonymous layout must not reflow');
         check(reader.bookshelf() && calls['x-shelf'] === 1, 'delegated bookshelf must fire once');
         check(reader.contents() && calls['x-contents'] === 1, 'delegated contents must fire once');
         check(reader.turnPage('previous') && calls['x-previous'] === 1, 'delegated previous must fire once');
         check(reader.turnPage('next') && calls['x-next'] === 1, 'delegated next must fire once');
-        check(reader.showToolbar() && shown(bar), 'more restores the anonymous original toolbar');
-        check(reader.hideToolbar() && !shown(bar), 'closing more restores folding');
+        check(reader.showToolbar() && allShown('#x-c > div', true), 'more restores anonymous controls');
+        check(reader.turnPage('next') && calls['x-next'] === 2 && allShown('#x-c > div', true),
+            'visible toolbar must allow PagePress without re-hiding');
+        check(reader.hideToolbar() && allShown('#x-c > div', false), 'explicit toggle restores visual hiding');
         reader.dispose();
-        check(shown(bar) && bottom(area) === originalBottom, 'original layout should be restored');
+        check(allShown('#x-c > div', true) && sameGeometry(original, geometry(area)), 'dispose retains original layout');
     });
 
-    record('anonymous fixed-height layout retains its official controls and supports partial matches', () => {
+    record('mixed drawing and text in a control group preserve official tools and independent actions', () => {
         const calls = anonymousFixture(false);
         const area = node('x-a');
         const bar = node('x-b');
-        const originalBottom = bottom(area);
+        const original = geometry(area);
+        const canvas = document.createElement('canvas');
+        canvas.width = 30;
+        canvas.height = 18;
+        node('x-next').appendChild(canvas);
+        const ctx = canvas.getContext('2d');
+        ctx.fillStyle = '#536674';
+        ctx.fillRect(0, 0, 30, 18);
+        const line = document.createElement('span');
+        line.textContent = '合成绘制行';
+        node('x-next').appendChild(line);
         const reader = WereadReader.create(document);
         const state = reader.refresh();
-        check(state.recognized && state.reason === 'layout-unconfirmed', 'unreclaimable area must preserve the bar');
-        check(shown(bar) && bottom(area) === originalBottom, 'unconfirmed layout must be restored');
-        check(state.canPageTurn && reader.turnPage('next') && calls['x-next'] === 1, 'visible toolbar can still turn pages');
+        check(state.recognized && state.reason === 'layout-unconfirmed', 'mixed content must preserve the official group');
+        check(allShown('#x-c > div', true) && shown(canvas) && shown(line), 'mixed drawing and text must remain visible');
+        check(state.canPageTurn && reader.turnPage('next') && calls['x-next'] === 1, 'uncertain layout still permits confirmed actions');
         node('x-shelf').remove();
         node('x-next').remove();
         const partial = reader.refresh(true);
-        check(partial.reason === 'controls-incomplete' && partial.canContents && !partial.canBookshelf, 'menu actions must be independent');
+        check(partial.reason === 'controls-incomplete' && partial.canContents && !partial.canBookshelf, 'menu actions remain independent');
         check(reader.contents() && calls['x-contents'] === 1, 'remaining contents action should work');
-        check(!reader.bookshelf() && !reader.turnPage('next'), 'absent controls cannot be dispatched');
+        check(!reader.bookshelf() && !reader.turnPage('next'), 'absent controls cannot dispatch');
         check(reader.turnPage('previous') && calls['x-previous'] === 1, 'remaining direction should work');
-        check(shown(bar) && bottom(area) === originalBottom, 'partial recognition must preserve official layout');
+        check(shown(bar) && sameGeometry(original, geometry(area)), 'partial recognition must preserve layout');
+        reader.dispose();
+    });
+
+    record('visibility-overriding children cause conservative restoration and mapping remains available', () => {
+        anonymousFixture();
+        node('x-next').firstElementChild.style.setProperty('visibility', 'visible', 'important');
+        const reader = WereadReader.create(document);
+        const state = reader.refresh();
+        check(state.recognized && state.reason === 'layout-unconfirmed' && allShown('#x-c > div', true),
+            'visible descendant must not leave a partially hidden control group');
+        check(reader.turnPage('next'), 'safe fallback must preserve page actions');
         reader.dispose();
     });
 
@@ -165,42 +266,45 @@
         const reader = WereadReader.create(document);
         const state = reader.refresh();
         check(!state.recognized && state.matchedControls === 2 && !state.canPageTurn, 'pagination without reading tools must be ignored');
-        check(shown(node('x-b')) && !reader.turnPage('next'), 'shelf UI must remain untouched');
+        check(allShown('#x-c > div', true) && !reader.turnPage('next'), 'shelf UI must remain untouched');
+        check(reader.restoreOriginalLayout(), 'recovery must be unconditional');
         reader.dispose();
     });
 
-    record('real page controls respect DOM selection, edit focus and modal interactions', () => {
+    record('selection, edit focus and real dialogs block turns in both toolbar modes', () => {
         fixture();
         let turns = 0;
         node('next').onclick = () => { turns += 1; };
         node('previous').onclick = () => { turns += 1; };
-        const reader = WereadReader.create(document);
-        reader.refresh();
-        check(reader.turnPage('next') && turns === 1, 'next control should fire once');
-        check(reader.turnPage('previous') && turns === 2, 'previous control should fire once');
-        const range = document.createRange();
-        range.selectNodeContents(node('reading-line'));
-        getSelection().addRange(range);
-        check(reader.hasOverlay(), 'text selection should pause page turns');
-        check(!reader.canTurnPage() && !reader.turnPage('next'), 'selected text must block page turns');
-        getSelection().removeAllRanges();
-        check(reader.canTurnPage(), 'page turns should recover after the selection closes');
-        const edit = document.createElement('textarea');
-        node('layout').appendChild(edit);
-        edit.focus();
-        check(reader.hasOverlay() && !reader.turnPage('next'), 'edit focus must block page turns');
-        edit.blur();
-        edit.remove();
-        const dialog = document.createElement('div');
-        dialog.setAttribute('role', 'dialog');
-        node('layout').appendChild(dialog);
-        check(reader.hasOverlay(), 'dialog should be detected from its layout');
-        check(!reader.turnPage('previous') && turns === 2, 'modal must block page turns');
-        dialog.remove();
-        check(reader.showToolbar(), 'more should display the toolbar');
-        check(!reader.canTurnPage() && !reader.turnPage('next'), 'more must block mapped page turns');
-        check(reader.hideToolbar(), 'closing more should restore reading');
-        check(reader.turnPage('next') && turns === 3, 'page turns should recover after interactions');
+        const reader = WereadReader.create(document, {originalLayout: true});
+        check(reader.refresh().reason === 'toolbar-shown' && allShown('footer > button', true), 'initial original preference is honored');
+        check(reader.turnPage('next') && turns === 1, 'official layout mapping works');
+        for (const original of [false, true]) {
+            reader.setOriginalLayout(original);
+            const range = document.createRange();
+            range.selectNodeContents(node('reading-line'));
+            getSelection().removeAllRanges();
+            getSelection().addRange(range);
+            check(reader.hasOverlay(), 'selection must be recognized before page action');
+            check(!reader.canTurnPage(), 'selection must block page eligibility');
+            check(!reader.turnPage('next'), 'selection must block page turns');
+            getSelection().removeAllRanges();
+            const edit = document.createElement('textarea');
+            node('layout').appendChild(edit);
+            edit.focus();
+            check(reader.hasOverlay() && !reader.turnPage('next'), 'edit focus must block page turns');
+            edit.blur();
+            edit.remove();
+            const dialog = document.createElement('div');
+            dialog.setAttribute('role', 'dialog');
+            node('layout').appendChild(dialog);
+            check(reader.hasOverlay() && !reader.turnPage('previous'), 'dialog must block page turns');
+            check(reader.restoreOriginalLayout(), 'recovery must work over an active dialog');
+            dialog.remove();
+            check(reader.turnPage('previous'), 'page turns recover after dialogs');
+            check(allShown('footer > button', true), 'recovering to original keeps official controls visible');
+        }
+        check(turns === 3, 'blocked actions must not dispatch a click');
         reader.dispose();
     });
 
@@ -217,13 +321,14 @@
     node('x-font').firstElementChild.click();
 
     setTimeout(() => {
-        record('more toolbar stays visible through a tool dialog and folds on return to reading', () => {
-            reader.refresh();
-            check(shown(node('x-b')), 'tool dialog must preserve original toolbar');
+        record('More remains in original layout after tool dialogs and normal page turns', () => {
+            check(reader.hasOverlay() && allShown('#x-c > div', true), 'tool dialog must preserve official controls');
             node('font-dialog').remove();
-            check(reader.refresh().reason === 'toolbar-folded', 'closing dialog should fold toolbar');
+            check(reader.refresh().reason === 'toolbar-shown', 'closing dialog must not re-hide original tools');
+            check(reader.turnPage('next') && allShown('#x-c > div', true), 'turning a page must preserve the user preference');
+            check(reader.hideToolbar() && allShown('#x-c > div', false), 'only an explicit toggle hides controls again');
             reader.dispose();
-            check(shown(node('x-b')), 'dispose should show toolbar');
+            check(allShown('#x-c > div', true), 'dispose should restore controls');
         });
         const report = document.createElement('pre');
         report.id = 'test-results';

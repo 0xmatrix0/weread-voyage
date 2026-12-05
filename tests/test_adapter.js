@@ -66,6 +66,14 @@ class Element {
         return Object.hasOwn(this.attributes, name);
     }
 
+    setAttribute(name, value) {
+        this.attributes[name] = value;
+    }
+
+    removeAttribute(name) {
+        delete this.attributes[name];
+    }
+
     append(element) {
         element.parentNode = this;
         this.children.push(element);
@@ -139,24 +147,32 @@ function matches(element, selector) {
     return operator === "*=" ? actual.includes(value) : actual === value;
 }
 
-function fixture(layoutMode = "anchored", generic = false) {
+function fixture(layoutMode = "anchored", generic = false, options = {}) {
     const document = new EventTarget();
     document.location = {href: "https://ink.weread.qq.com/reader/test-a"};
     document.selection = {rangeCount: 0};
+    document.resizeEvents = 0;
     document.getSelection = () => document.selection;
     document.createEvent = () => ({initUIEvent() {}});
     document.defaultView = {
         innerWidth: 768,
         innerHeight: 1024,
-        dispatchEvent() {},
+        dispatchEvent() { document.resizeEvents += 1; },
         getComputedStyle(element) {
             const css = property => element.style.getPropertyValue(property) ||
                 element.baseStyle[property] || "";
+            let visibility = "";
+            let ancestor = element;
+            while (ancestor && !visibility) {
+                visibility = ancestor.style.getPropertyValue("visibility") || ancestor.baseStyle.visibility || "";
+                ancestor = ancestor.parentNode;
+            }
             return {
                 display: css("display") || "block",
-                visibility: css("visibility") || "visible",
+                visibility: visibility || "visible",
                 cursor: css("cursor") || "auto",
                 position: css("position") || "static",
+                backgroundImage: css("background-image") || "none",
                 paddingBottom: css("padding-bottom") || "0px",
                 bottom: css("bottom") || "auto"
             };
@@ -166,8 +182,10 @@ function fixture(layoutMode = "anchored", generic = false) {
     document.body = document.documentElement.append(new Element(document, "body"));
     document.activeElement = document.body;
     document.queries = 0;
+    document.discoveryQueries = 0;
     document.querySelectorAll = selectors => {
         document.queries += 1;
+        if (selectors.includes("footer")) document.discoveryQueries += 1;
         return document.documentElement.getElementsByTagName("*")
             .filter(element => selectors.split(",").some(selector => matches(element, selector)));
     };
@@ -202,76 +220,137 @@ function fixture(layoutMode = "anchored", generic = false) {
         document.elementFromPoint = (x, y) => document.body.getElementsByTagName("*").reverse()
             .find(element => {
                 const box = element.getBoundingClientRect();
-                return x >= box.left && x < box.right && y >= box.top && y < box.bottom;
+                return document.defaultView.getComputedStyle(element).visibility === "visible" &&
+                    x >= box.left && x < box.right && y >= box.top && y < box.bottom;
             }) || document.body;
     }
 
     let time = 0;
     const statuses = [];
     const adapter = load("reader-adapter.js", () => time).WereadReader.create(document, {
-        onStatus: status => statuses.push(status)
+        onStatus: status => statuses.push(status),
+        ...options
     });
     return {document, region, toolbar, controls, adapter, statuses,
         advance(ms) { time += ms; }};
 }
 
-test("recognizes the reading tools and releases their reserved area; More is temporary", () => {
-    const item = fixture();
-    const {adapter, region, toolbar, controls, document} = item;
+function visibility(element) {
+    return element.ownerDocument.defaultView.getComputedStyle(element).visibility;
+}
+
+function assertControls(controlMap, value) {
+    for (const control of Object.values(controlMap)) {
+        assert.equal(visibility(control), value);
+    }
+}
+
+test("hides only verified tools without changing the original reading layout", () => {
+    const {adapter, region, toolbar, controls, document} = fixture();
+    const bounds = region.getBoundingClientRect();
+    const barBounds = toolbar.getBoundingClientRect();
+    const originalStyle = {...region.style.values};
     assert.equal(adapter.refresh().reason, "toolbar-folded");
     assert.equal(adapter.isReading(), true);
-    assert.equal(toolbar.style.getPropertyValue("display"), "none");
-    assert.equal(region.style.getPropertyValue("bottom"), "0px");
+    assert.equal(adapter.isToolbarShown(), false);
+    assertControls(controls, "hidden");
+    assert.deepEqual(region.getBoundingClientRect(), bounds);
+    assert.deepEqual(toolbar.getBoundingClientRect(), barBounds);
+    assert.deepEqual(region.style.values, originalStyle);
+    assert.deepEqual(toolbar.style.values, {});
+    assert.equal(document.resizeEvents, 0);
     assert.equal(adapter.turnPage("next"), true);
-    assert.equal(controls.next.clicks, 1);
     assert.equal(adapter.bookshelf(), true);
     assert.equal(adapter.contents(), true);
+    assert.equal(controls.next.clicks, 1);
     assert.equal(controls.bookshelf.clicks, 1);
     assert.equal(controls.contents.clicks, 1);
-
-    assert.equal(adapter.showToolbar(), true);
-    assert.equal(adapter.isToolbarShown(), true);
-    assert.equal(adapter.refresh().canPageTurn, false);
-    assert.equal(adapter.canTurnPage(), false);
-    assert.equal(adapter.turnPage("next"), false);
-    assert.equal(toolbar.style.getPropertyValue("display"), "");
-    assert.equal(region.style.getPropertyValue("bottom"), "50px");
-    const popup = document.body.append(new Element(document, "div", {role: "dialog"}, [0, 100, 700, 800]));
-    controls.font.click();
-    item.advance(500);
-    assert.equal(adapter.refresh().toolbarVisible, true);
-    assert.equal(adapter.turnPage("next"), false);
-    document.body.remove(popup);
-    assert.equal(adapter.refresh().reason, "toolbar-folded");
-    assert.equal(adapter.isToolbarShown(), false);
-    assert.equal(adapter.canTurnPage(), true);
-
     adapter.dispose();
-    assert.equal(region.style.getPropertyValue("bottom"), "50px");
-    assert.equal(region.style.getPropertyPriority("bottom"), "important");
-    assert.equal(toolbar.style.getPropertyValue("display"), "");
+    assertControls(controls, "visible");
+    assert.deepEqual(region.getBoundingClientRect(), bounds);
+    assert.equal(document.resizeEvents, 0);
     assert.equal(adapter.turnPage("next"), false);
 });
 
-test("keeps the official toolbar when layout cannot be reclaimed", () => {
-    const {adapter, toolbar, region, controls, statuses} = fixture("static");
+test("More pins the original layout while PagePress continues to turn pages", () => {
+    const {adapter, region, controls, document, advance} = fixture();
+    adapter.refresh();
+    assert.equal(adapter.showToolbar(), true);
+    assert.equal(adapter.isOriginalLayout(), true);
+    assert.equal(adapter.isToolbarShown(), true);
+    assertControls(controls, "visible");
+    assert.equal(adapter.refresh().canPageTurn, true);
+    assert.equal(adapter.canTurnPage(), true);
+    assert.equal(adapter.turnPage("next"), true);
+    assert.equal(controls.next.clicks, 1);
+    controls.font.click();
+    advance(1000);
+    assert.equal(adapter.refresh().reason, "toolbar-shown");
+    assertControls(controls, "visible");
+    assert.equal(adapter.hideToolbar(), true);
+    assert.equal(adapter.isOriginalLayout(), false);
+    assertControls(controls, "hidden");
+    assert.equal(adapter.turnPage("next"), true);
+    assert.equal(controls.next.clicks, 2);
+    assert.equal(region.style.getPropertyValue("bottom"), "50px");
+    assert.equal(document.resizeEvents, 0);
+});
+
+test("preserves the entire official toolbar when a matched group mixes a drawing layer", () => {
+    const {adapter, toolbar, region, controls, document} = fixture("static", true);
+    const canvas = controls.next.parentNode.append(new Element(document, "canvas", {}, [310, 978, 390, 1010]));
+    const line = toolbar.append(new Element(document, "div", {}, [0, 975, 160, 998]));
+    line.textContent = "合成文档中的一行文字";
     const first = adapter.refresh();
     assert.equal(first.recognized, true);
     assert.equal(first.reason, "layout-unconfirmed");
     assert.equal(first.toolbarVisible, true);
+    assert.equal(first.canPageTurn, true);
+    assertControls(controls, "visible");
+    assert.equal(visibility(canvas), "visible");
+    assert.equal(visibility(line), "visible");
     assert.equal(toolbar.style.getPropertyValue("display"), "");
     assert.equal(region.style.getPropertyValue("bottom"), "50px");
-    adapter.refresh();
-    assert.equal(statuses.length, 1);
     assert.equal(adapter.turnPage("previous"), true);
     assert.equal(controls.previous.clicks, 1);
+    assert.equal(document.resizeEvents, 0);
 });
 
-test("can fold a floating toolbar when the reading region already covers the screen", () => {
-    const {adapter, toolbar, region} = fixture("overlaid");
-    assert.equal(adapter.refresh().reason, "toolbar-folded");
-    assert.equal(toolbar.style.getPropertyValue("display"), "none");
+test("hides only complete anonymous control slots and preserves their hit-test geometry", () => {
+    const {adapter, toolbar, region, controls, document} = fixture("anchored", true);
+    const bounds = toolbar.getBoundingClientRect();
+    const state = adapter.refresh();
+    assert.equal(state.recognition, "geometry");
+    assert.equal(state.matchedControls, 5);
+    assert.equal(state.reason, "toolbar-folded");
+    assertControls(controls, "hidden");
+    for (const control of Object.values(controls)) {
+        assert.equal(control.parentNode.style.getPropertyValue("visibility"), "hidden");
+    }
+    assert.deepEqual(toolbar.getBoundingClientRect(), bounds);
     assert.equal(region.style.getPropertyValue("bottom"), "50px");
+    assert.equal(toolbar.style.getPropertyValue("visibility"), "");
+    const hit = document.elementFromPoint(305, 985);
+    assert.equal(controls.next.parentNode.contains(hit), false);
+    assert.equal(adapter.bookshelf(), true);
+    assert.equal(adapter.contents(), true);
+    assert.equal(adapter.turnPage("next"), true);
+    assert.equal(adapter.turnPage("previous"), true);
+    assert.equal(controls.next.clicks, 1);
+    assert.equal(controls.previous.clicks, 1);
+    assert.equal(adapter.showToolbar(), true);
+    assertControls(controls, "visible");
+    assert.equal(adapter.hideToolbar(), true);
+    assertControls(controls, "hidden");
+});
+
+test("visibility overrides in tool descendants make visual hiding unsafe", () => {
+    const {adapter, controls} = fixture("static", true);
+    controls.next.style.setProperty("visibility", "visible", "important");
+    assert.equal(adapter.refresh().reason, "layout-unconfirmed");
+    assertControls(controls, "visible");
+    assert.equal(adapter.canTurnPage(), true);
+    assert.equal(adapter.turnPage("next"), true);
 });
 
 test("keeps partial controls independent and preserves the official toolbar", () => {
@@ -282,7 +361,7 @@ test("keeps partial controls independent and preserves the official toolbar", ()
         } else if (missing === "hidden") {
             controls.contents.style.setProperty("display", "none");
         } else {
-            toolbar.append(new Element(document, "button", {"title": "目录"}, [600, 974, 710, 1024]));
+            toolbar.append(new Element(document, "button", {title: "目录"}, [600, 974, 710, 1024]));
         }
         const state = adapter.refresh();
         assert.equal(state.recognized, true);
@@ -290,7 +369,7 @@ test("keeps partial controls independent and preserves the official toolbar", ()
         assert.equal(state.canBookshelf, true);
         assert.equal(state.canContents, false);
         assert.equal(state.canPageTurn, true);
-        assert.equal(toolbar.style.getPropertyValue("display"), "");
+        assert.equal(visibility(controls.next), "visible");
         assert.equal(adapter.bookshelf(), true);
         assert.equal(adapter.contents(), false);
         assert.equal(adapter.turnPage("next"), true);
@@ -298,41 +377,10 @@ test("keeps partial controls independent and preserves the official toolbar", ()
     }
 });
 
-test("recognizes plain nested div/span labels in a bottom group with no role or class", () => {
-    const {adapter, toolbar, region, controls} = fixture("anchored", true);
-    const state = adapter.refresh();
-    assert.equal(state.recognition, "geometry");
-    assert.equal(state.matchedControls, 5);
-    assert.equal(state.reason, "toolbar-folded");
-    assert.equal(toolbar.style.getPropertyValue("display"), "none");
-    assert.equal(region.style.getPropertyValue("bottom"), "0px");
-    assert.equal(adapter.bookshelf(), true);
-    assert.equal(adapter.contents(), true);
-    assert.equal(adapter.turnPage("next"), true);
-    assert.equal(adapter.turnPage("previous"), true);
-    assert.equal(controls.next.clicks, 1);
-    assert.equal(controls.previous.clicks, 1);
-    assert.equal(adapter.showToolbar(), true);
-    assert.equal(adapter.hideToolbar(), true);
-});
-
-test("maps confirmed generic controls with unreclaimable or absent layout and rejects disabled targets", () => {
-    const {adapter, toolbar, controls, region, document} = fixture("static", true);
-    assert.equal(adapter.refresh().reason, "layout-unconfirmed");
-    assert.equal(adapter.canTurnPage(), true);
-    assert.equal(toolbar.style.getPropertyValue("display"), "");
-    controls.next.parentNode.attributes.class = "nextDisabled";
-    assert.equal(adapter.turnPage("next"), false);
-    assert.equal(adapter.turnPage("previous"), true);
-    document.body.remove(region);
-    assert.equal(adapter.turnPage("previous"), true);
-    assert.equal(adapter.contents(), true);
-});
-
-test("a missing direction or bookshelf leaves other identified controls available", () => {
+test("disabled or absent navigation leaves other identified actions available", () => {
     const {adapter, toolbar, controls} = fixture();
     toolbar.remove(controls.bookshelf);
-    toolbar.remove(controls.next);
+    controls.next.disabled = true;
     const state = adapter.refresh();
     assert.equal(state.recognized, true);
     assert.equal(state.canBookshelf, false);
@@ -355,88 +403,103 @@ test("shelf pagination and a login route cannot be mistaken for a reading group"
     document.location.href = "https://weread.qq.com/wrwebsimplenjlogic/login";
     assert.equal(adapter.refresh(true).recognized, false);
     assert.equal(adapter.turnPage("next"), false);
+    assert.equal(adapter.restoreOriginalLayout(), true);
+    assert.equal(adapter.isOriginalLayout(), true);
 });
 
-test("retains original styles when the page changes and rediscovers the replaced toolbar", () => {
-    const {adapter, toolbar, region, document, controls} = fixture();
+test("original-layout preference survives replaced controls and routes", () => {
+    const {adapter, toolbar, controls, document} = fixture();
+    controls.previous.style.setProperty("visibility", "visible", "important");
     adapter.refresh();
-    toolbar.style.setProperty("display", "none"); // Site's own newly applied style.
-    adapter.refresh();
-    assert.equal(adapter.isReading(), false);
-    assert.equal(toolbar.style.getPropertyPriority("display"), "");
-    assert.equal(region.style.getPropertyValue("bottom"), "50px");
-
+    assert.equal(visibility(controls.previous), "hidden");
+    assert.equal(adapter.restoreOriginalLayout(), true);
+    assert.equal(controls.previous.style.getPropertyValue("visibility"), "visible");
+    assert.equal(controls.previous.style.getPropertyPriority("visibility"), "important");
     document.body.remove(toolbar);
     document.location.href = "https://ink.weread.qq.com/home";
     assert.equal(adapter.refresh().recognized, false);
-    assert.equal(adapter.turnPage("next"), false);
-    assert.equal(controls.next.clicks, 0);
-
+    assert.equal(adapter.isOriginalLayout(), true);
     document.location.href = "https://ink.weread.qq.com/reader/test-b";
-    const replacement = document.body.append(new Element(document, "footer", {class: "readerToolbar"},
-        [0, 974, 768, 1024], {position: "fixed"}));
-    ["书架", "目录", "上一页", "下一页"].forEach((name, index) => {
-        const button = replacement.append(new Element(document, "button", {}, [index * 120, 974, index * 120 + 100, 1024]));
-        button.textContent = name;
-    });
-    assert.equal(adapter.refresh().reason, "toolbar-folded");
+    document.body.append(toolbar);
+    assert.equal(adapter.refresh().reason, "toolbar-shown");
+    assertControls(controls, "visible");
     assert.equal(adapter.turnPage("next"), true);
-    assert.equal(replacement.children[3].clicks, 1);
-    assert.equal(controls.next.clicks, 0);
+    assert.equal(adapter.isOriginalLayout(), true);
+    assert.equal(adapter.setOriginalLayout(false), true);
+    assertControls(controls, "hidden");
 });
 
-test("protects disabled navigation, editing, selected text and modal interactions", () => {
-    const {document, controls, adapter, toolbar} = fixture();
+test("official layout can be selected at initialization and restored over active dialogs", () => {
+    const {adapter, controls, document} = fixture("anchored", false, {originalLayout: true});
+    assert.equal(adapter.refresh().reason, "toolbar-shown");
+    assertControls(controls, "visible");
+    assert.equal(adapter.turnPage("next"), true);
+    assert.equal(adapter.hideToolbar(), true);
+    assertControls(controls, "hidden");
+    const modal = document.body.append(new Element(document, "div", {role: "dialog"}));
+    assert.equal(adapter.restoreOriginalLayout(), true);
+    assertControls(controls, "visible");
+    assert.equal(adapter.hasOverlay(), true);
+    assert.equal(adapter.turnPage("next"), false);
+    document.body.remove(modal);
+    assert.equal(adapter.turnPage("next"), true);
+    assertControls(controls, "visible");
+});
+
+test("protects disabled navigation, editing, selection and modal interactions in either mode", () => {
+    const {document, controls, adapter} = fixture();
     controls.next.disabled = true;
     assert.equal(adapter.refresh().recognized, true);
     assert.equal(adapter.turnPage("next"), false);
     assert.equal(adapter.turnPage("previous"), true);
-    const editor = document.body.append(new Element(document, "textarea"));
-    document.activeElement = editor;
-    assert.equal(adapter.hasOverlay(), true);
-    assert.equal(adapter.turnPage("previous"), false);
-    assert.equal(adapter.showToolbar(), false);
-
-    document.activeElement = document.body;
-    document.selection = {rangeCount: 1, isCollapsed: false};
-    assert.equal(adapter.hasOverlay(), true);
-    assert.equal(adapter.turnPage("previous"), false);
-
-    document.selection = {rangeCount: 0};
-    const modal = document.body.append(new Element(document, "div", {class: "readerModal"}));
-    assert.equal(adapter.turnPage("previous"), false);
-    modal.style.setProperty("display", "none");
-    assert.equal(adapter.turnPage("previous"), true);
-    assert.equal(controls.previous.clicks, 2);
-    assert.equal(toolbar.style.getPropertyValue("display"), "none");
+    for (const original of [false, true]) {
+        adapter.setOriginalLayout(original);
+        const editor = document.body.append(new Element(document, "textarea"));
+        document.activeElement = editor;
+        assert.equal(adapter.hasOverlay(), true);
+        assert.equal(adapter.canTurnPage(), false);
+        assert.equal(adapter.turnPage("previous"), false);
+        document.activeElement = document.body;
+        document.selection = {rangeCount: 1, isCollapsed: false};
+        assert.equal(adapter.hasOverlay(), true);
+        assert.equal(adapter.turnPage("previous"), false);
+        document.selection = {rangeCount: 0};
+        const modal = document.body.append(new Element(document, "div", {class: "readerModal"}));
+        assert.equal(adapter.turnPage("previous"), false);
+        modal.style.setProperty("display", "none");
+        assert.equal(adapter.turnPage("previous"), true);
+        document.body.remove(modal);
+        document.body.remove(editor);
+    }
+    assert.equal(controls.previous.clicks, 3);
 });
 
-test("withdraws the fold independently of confirmed actions when layout changes", () => {
-    const {document, region, toolbar, adapter} = fixture();
+test("restores former hidden control styles when the website changes its subtree", () => {
+    const {adapter, toolbar, controls, document} = fixture("anchored", true);
     assert.equal(adapter.refresh().reason, "toolbar-folded");
-    document.body.remove(region);
+    const draw = controls.next.parentNode.append(new Element(document, "canvas", {}, [305, 975, 380, 1012]));
     const state = adapter.refresh();
     assert.equal(state.reason, "layout-unconfirmed");
-    assert.equal(state.toolbarVisible, true);
-    assert.equal(state.canPageTurn, true);
+    assertControls(controls, "visible");
+    assert.equal(visibility(draw), "visible");
     assert.equal(adapter.turnPage("next"), true);
-    assert.equal(toolbar.style.getPropertyValue("display"), "");
+    assert.equal(toolbar.style.getPropertyValue("visibility"), "");
 });
 
-test("polling reuses validated nodes and periodically checks for replaced or ambiguous controls", () => {
+test("polling reuses discovered toolbar nodes and checks for new ambiguous controls", () => {
     const {document, toolbar, adapter, advance} = fixture();
     adapter.refresh();
-    const queries = document.queries;
+    const queries = document.discoveryQueries;
     for (let i = 0; i < 3; i += 1) {
         advance(200);
         adapter.refresh();
     }
-    assert.equal(document.queries, queries);
+    assert.equal(document.discoveryQueries, queries);
     toolbar.append(new Element(document, "button", {title: "目录"}, [600, 974, 700, 1024]));
     advance(1000);
     const state = adapter.refresh();
     assert.equal(state.recognized, true);
     assert.equal(state.canContents, false);
     assert.equal(state.reason, "controls-incomplete");
-    assert.equal(toolbar.style.getPropertyValue("display"), "");
+    assert.equal(toolbar.style.getPropertyValue("visibility"), "");
 });
