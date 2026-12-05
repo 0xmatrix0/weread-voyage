@@ -7,9 +7,12 @@
     <link rel="stylesheet" href="shell.css">
 </head>
 <body class="native-header">
-    <button id="back-menu" type="button">菜单</button>
-    <button id="exit" type="button">退出阅读</button>
-    <span id="status" role="status"></span>
+    <div class="header-row">
+        <span>页航 · 兼容</span>
+        <button id="back-menu" type="button">返回菜单</button>
+        <button id="exit" class="primary" type="button">退出阅读</button>
+    </div>
+    <div id="status" role="status"></div>
     <script src="native-controls.js"></script>
     <script src="native-header.js"></script>
 </body>

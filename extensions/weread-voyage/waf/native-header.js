@@ -10,9 +10,14 @@
         status.textContent = message;
     }
 
+    var exitAction = native.createExitAction(root, report);
+
     exit.addEventListener('click', function () {
-        report(native.exit(root.kindle) ? '正在退出…' : '8 秒内短按电源键 3 次退出');
+        exitAction.request();
     }, false);
+
+    root.addEventListener('unload', exitAction.cancel, false);
+    root.addEventListener('pagehide', exitAction.cancel, false);
 
     if (menu) {
         menu.addEventListener('click', function () {

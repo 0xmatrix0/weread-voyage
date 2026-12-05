@@ -8,7 +8,6 @@
     function createShell(window, document, native) {
         var status = document.getElementById('status');
         var note = document.getElementById('mode-note');
-        var more = document.getElementById('more');
         var resume = document.getElementById('resume');
         var retry = document.getElementById('retry');
         var exit = document.getElementById('exit');
@@ -32,6 +31,8 @@
             status.textContent = message;
         }
 
+        var exitAction = native.createExitAction(window, report);
+
         function showRetry(visible) {
             // Explicit attributes also work in WebKit builds predating the
             // reflected HTMLElement.hidden property.
@@ -51,11 +52,7 @@
 
         function requestExit() {
             clearWatchdog();
-            if (native.exit(kindle())) {
-                report('正在退出…');
-            } else {
-                report('无法关闭窗口。请使用系统主页，或在 8 秒内短按电源键 3 次退出。');
-            }
+            exitAction.request();
         }
 
         function observeInitialLoad() {
@@ -109,7 +106,7 @@
                 uri = window.location.href.replace(/[^/]*$/, 'header.html');
             }
             try {
-                api.createHeader(uri, 40, true);
+                api.createHeader(uri, 84, true);
             } catch (error) {
                 // Header support differs across firmware versions. System chrome
                 // remains in place, and the supervisor has an independent exit.
@@ -117,8 +114,7 @@
         }
 
         function open() {
-            active = true;
-            if (created || creating) {
+            if (!active || created || creating) {
                 return;
             }
             var api = chrome();
@@ -131,6 +127,7 @@
 
             creating = true;
             showRetry(false);
+            retry.disabled = true;
             resume.disabled = true;
             report('正在打开微信读书…');
             try {
@@ -144,18 +141,21 @@
                 createHeader(api);
                 if (typeof api.setTitleBar === 'function') {
                     try {
-                        api.setTitleBar('', '页航');
+                        api.setTitleBar('', '页航 · 兼容');
                     } catch (error) {
                         // Retain normal system chrome when title control is absent.
                     }
                 }
-                more.disabled = typeof api.setContentWinDisplay !== 'function';
-                resume.disabled = more.disabled;
+                resume.disabled = typeof api.setContentWinDisplay !== 'function';
+                if (!resume.disabled) {
+                    resume.removeAttribute('hidden');
+                }
                 report('请使用微信读书原有的书架、目录及底部工具栏。');
             } catch (error) {
                 clearWatchdog();
                 report('无法打开微信读书，请检查网络或退出重试。');
                 showRetry(!created);
+                retry.disabled = created;
             } finally {
                 creating = false;
             }
@@ -166,12 +166,24 @@
                 window.clearTimeout(pendingGo);
                 pendingGo = null;
             }
-            open();
+            active = true;
+            if (!created && !creating) {
+                var api = chrome();
+                if (!api || typeof api.createContentWindow !== 'function') {
+                    report('此固件无法打开独立系统网页窗口。');
+                    retry.disabled = true;
+                } else {
+                    report('点击下方按钮打开微信读书。');
+                    retry.disabled = false;
+                }
+                showRetry(true);
+            }
         }
 
         function pause() {
             active = false;
             clearWatchdog();
+            exitAction.cancel();
         }
 
         function unload() {
@@ -186,10 +198,9 @@
             var config = window.WereadVoyageConfig || {};
             note.textContent = config.pagePressMode === 'mapped' ?
                 '该窗口无法确认阅读状态，映射翻页已暂停。请使用触屏。' :
-                '压感翻页由系统处理。';
+                '压感键由系统传递，能否翻页取决于固件和网页。';
 
             resume.addEventListener('click', revealContent, false);
-            more.addEventListener('click', revealContent, false);
             retry.addEventListener('click', open, false);
             exit.addEventListener('click', requestExit, false);
             dismiss.addEventListener('click', function (event) {

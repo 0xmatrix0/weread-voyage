@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const test = require('node:test');
 const path = require('node:path');
 const fs = require('node:fs');
+const vm = require('node:vm');
 
 const waf = path.join(__dirname, '..', 'extensions', 'weread-voyage', 'waf');
 const native = require(path.join(waf, 'native-controls.js'));
@@ -24,7 +25,7 @@ function element() {
 
 function session(options = {}) {
     const elements = {};
-    for (const id of ['status', 'mode-note', 'more', 'resume', 'retry', 'exit', 'menu-dismiss']) {
+    for (const id of ['status', 'mode-note', 'resume', 'retry', 'exit', 'menu-dismiss']) {
         elements[id] = element();
     }
     const calls = [];
@@ -44,7 +45,8 @@ function session(options = {}) {
     const window = {
         kindle: {
             chrome,
-            messaging: { sendStringMessage(...args) { calls.push(['message', ...args]); } }
+            messaging: { sendStringMessage(...args) { calls.push(['message', ...args]); } },
+            appmgr: { back() { calls.push(['back']); } }
         },
         Kindle: { use(callback) {
             callback({ applicationManager: {
@@ -76,6 +78,10 @@ function session(options = {}) {
 test('WAF launch creates one native content window for both input modes', () => {
     const s = session({ mapped: true });
     s.events.go();
+    assert.equal(s.calls.filter(c => c[0] === 'content').length, 0,
+        'compatibility landing page must be visible before opening remote content');
+    assert.equal(s.elements.retry.disabled, false);
+    s.elements.retry.click();
     s.events.pause();
     s.events.go();
     s.runTimers();
@@ -83,11 +89,11 @@ test('WAF launch creates one native content window for both input modes', () => 
         ['content', 'https://ink.weread.qq.com/']
     ]);
     assert.deepEqual(s.calls.find(c => c[0] === 'header'), [
-        'header', 'file:///opt/var/local/mesquite/weread/header.html', 40, true
+        'header', 'file:///opt/var/local/mesquite/weread/header.html', 84, true
     ]);
     assert.match(s.elements['mode-note'].textContent, /映射翻页已暂停/);
-    assert.equal(s.elements.more.disabled, false);
-    s.elements.more.click();
+    assert.equal(s.elements.resume.disabled, false);
+    s.elements.resume.click();
     assert.deepEqual(s.calls.at(-1), ['display', 'foreground']);
     let consumed = false;
     s.elements['menu-dismiss'].listeners.click({
@@ -106,6 +112,8 @@ test('WAF launch creates one native content window for both input modes', () => 
 test('native controls use fixed messages and tolerate missing methods', () => {
     assert.equal(native.exit(null), false);
     assert.equal(native.exit({ messaging: { sendStringMessage() { throw new Error(); } } }), false);
+    assert.equal(native.back(null), false);
+    assert.equal(native.back({ appmgr: { back() { throw new Error(); } } }), false);
     assert.equal(native.displayContent(undefined, false), false);
     assert.equal(native.displayContent({ chrome: { setContentWinDisplay(v) {
         assert.equal(v, 'background');
@@ -116,6 +124,7 @@ test('native controls use fixed messages and tolerate missing methods', () => {
 test('initial load callback schedules a watchdog that is cancelled on completion or pause', () => {
     const s = session({ loadCallbacks: true });
     s.events.go();
+    s.elements.retry.click();
     assert.equal(s.timers.size, 1);
     s.chrome.onContentProgress(1);
     assert.equal(s.timers.size, 0);
@@ -124,14 +133,16 @@ test('initial load callback schedules a watchdog that is cancelled on completion
 
     const paused = session({ loadCallbacks: true });
     paused.events.go();
+    paused.elements.retry.click();
     paused.events.pause();
     paused.runTimers();
     assert.equal(paused.calls.filter(c => c[0] === 'message').length, 0);
 
     const hung = session({ loadCallbacks: true });
     hung.events.go();
+    hung.elements.retry.click();
     hung.runTimers();
-    assert.deepEqual(hung.calls.at(-1), [
+    assert.deepEqual(hung.calls.find(c => c[0] === 'message'), [
         'message', 'com.lab126.appmgrd', 'stop', 'com.github.wereadvoyage.reader'
     ]);
 });
@@ -139,6 +150,7 @@ test('initial load callback schedules a watchdog that is cancelled on completion
 test('unsupported and rejected native calls retain the local retry and exit controls', () => {
     const failed = session({ contentFails: true });
     failed.events.go();
+    failed.elements.retry.click();
     assert.equal(failed.elements.retry.hidden, false);
     assert.equal(failed.elements.resume.disabled, true);
     failed.chrome.createContentWindow = () => {};
@@ -149,8 +161,68 @@ test('unsupported and rejected native calls retain the local retry and exit cont
     delete missing.window.kindle.chrome;
     missing.events.go();
     assert.equal(missing.elements.retry.hidden, false);
+    assert.equal(missing.elements.retry.disabled, true);
     missing.elements.exit.click();
     assert.equal(missing.calls.at(-1)[2], 'stop');
+});
+
+test('exit falls back to ordinary navigation if stop fails or fails to close', () => {
+    const missingMessaging = session();
+    delete missingMessaging.window.kindle.messaging;
+    missingMessaging.events.go();
+    missingMessaging.elements.exit.click();
+    assert.deepEqual(missingMessaging.calls.at(-1), ['back']);
+    missingMessaging.runTimers();
+    assert.match(missingMessaging.elements.status.textContent, /系统主页/);
+
+    const notClosed = session();
+    notClosed.events.go();
+    notClosed.elements.exit.click();
+    assert.equal(notClosed.calls.at(-1)[0], 'message');
+    notClosed.runTimers();
+    assert.deepEqual(notClosed.calls.at(-1), ['back']);
+
+    const paused = session();
+    paused.events.go();
+    paused.elements.exit.click();
+    paused.events.pause();
+    paused.runTimers();
+    assert.equal(paused.calls.filter(c => c[0] === 'back').length, 0);
+});
+
+test('native header exposes its own menu and exit without the parent window', () => {
+    const header = fs.readFileSync(path.join(waf, 'header.html'), 'utf8');
+    assert.match(header, /<button id="exit"[^>]*>退出阅读<\/button>/);
+    const calls = [];
+    const controls = { status: element(), exit: element(), 'back-menu': element() };
+    const localWindow = {
+        document: { getElementById: id => controls[id] },
+        kindle: {
+            chrome: { setContentWinDisplay(state) { calls.push(['content', state]); } },
+            messaging: { sendStringMessage(...args) { calls.push(['message', ...args]); } }
+        },
+        setTimeout() { return 1; },
+        clearTimeout() {},
+        addEventListener() {}
+    };
+    vm.runInNewContext(fs.readFileSync(path.join(waf, 'native-controls.js'), 'utf8'), localWindow);
+    vm.runInNewContext(fs.readFileSync(path.join(waf, 'native-header.js'), 'utf8'), localWindow);
+    controls['back-menu'].click();
+    controls.exit.click();
+    assert.deepEqual(calls, [
+        ['content', 'background'],
+        ['message', 'com.lab126.appmgrd', 'stop', 'com.github.wereadvoyage.reader']
+    ]);
+});
+
+test('visible compatibility and error pages explain the USB recovery route', () => {
+    for (const file of ['index.html', 'error.html']) {
+        const markup = fs.readFileSync(path.join(waf, file), 'utf8');
+        assert.match(markup, /extensions\/weread-voyage\//);
+        assert.match(markup, /exit\.request/);
+        assert.match(markup, /安全弹出/);
+        assert.match(markup, /系统主页/);
+    }
 });
 
 test('WAF manifest requests private persistent app cookies without Amazon tokens', () => {
