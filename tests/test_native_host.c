@@ -10,15 +10,19 @@ FsrInput *fsr_input_new(FsrInputTurn turn, void *context)
     (void)turn; (void)context;
     return NULL;
 }
+void fsr_input_set_logger(FsrInput *input, void (*logger)(void *, const char *))
+{
+    (void)input; (void)logger;
+}
+static bool raw_active;
 int fsr_input_set_active(FsrInput *input, int active)
 {
-    (void)input; (void)active;
-    return 0;
+    raw_active = input && active;
+    return raw_active;
 }
 int fsr_input_is_active(const FsrInput *input)
 {
-    (void)input;
-    return 0;
+    return input && raw_active;
 }
 int fsr_input_block_system_key(FsrInput *input, int direction, int pressed)
 {
@@ -41,7 +45,12 @@ static bool reading;
 static bool document_ready;
 static int view_load_status;
 static bool menu_availability[3];
-static int test_widgets[6];
+static bool action_result = true;
+static int test_widgets[11];
+static int menu_page;
+static bool reader_above;
+static unsigned int title_changes;
+static const char *window_title;
 static bool menu_sensitivity[3];
 static Widget *hidden_widget, *shown_widget, *focused_widget;
 static int stops, quits;
@@ -117,10 +126,20 @@ static void js_release(void *source)
 {
     (void)source;
 }
+static bool is_action_script(const char *script)
+{
+    return strstr(script, ".bookshelf()") || strstr(script, ".contents()") ||
+           strstr(script, ".showToolbar()") || strstr(script, ".turnPage(");
+}
+
 static void *js_evaluate(void *context, void *source, void *this_object,
                          void *url, int line, void **exception)
 {
     (void)context; (void)this_object; (void)url; (void)line; (void)exception;
+    if (is_action_script(source)) {
+        ++evaluations;
+        executed_script = source;
+    }
     return source;
 }
 static bool js_is_boolean(void *context, void *value)
@@ -132,6 +151,7 @@ static bool js_to_boolean(void *context, void *value)
 {
     (void)context;
     const char *script = value;
+    if (is_action_script(script)) return action_result;
     if (strstr(script, "document.readyState")) return document_ready;
     if (strstr(script, "canBookshelf")) return menu_availability[0];
     if (strstr(script, "canContents")) return menu_availability[1];
@@ -144,6 +164,22 @@ static void widget_sensitive(Widget *widget, Bool sensitive)
     for (size_t i = 0; i < 3; ++i) {
         if (widget == &test_widgets[i]) menu_sensitivity[i] = sensitive;
     }
+}
+static void set_window_title(Widget *widget, const char *title)
+{
+    (void)widget;
+    window_title = title;
+    ++title_changes;
+}
+static void notebook_current_page(Widget *widget, int page)
+{
+    (void)widget;
+    menu_page = page;
+}
+static void reader_set_above(Widget *widget, Bool above)
+{
+    (void)widget;
+    reader_above = above;
 }
 static void widget_hide(Widget *widget)
 {
@@ -200,6 +236,9 @@ static void configure_stubs(void)
     api.JSValueIsBoolean = js_is_boolean;
     api.JSValueToBoolean = js_to_boolean;
     api.gtk_widget_set_sensitive = widget_sensitive;
+    api.gtk_window_set_title = set_window_title;
+    api.gtk_notebook_set_current_page = notebook_current_page;
+    api.gtk_event_box_set_above_child = reader_set_above;
     api.gtk_widget_hide = widget_hide;
     api.gtk_widget_show_all = widget_show_all;
     api.gtk_widget_grab_focus = widget_focus;
@@ -372,11 +411,123 @@ static void test_menu_availability(void)
     assert(!menu_sensitivity[0] && !menu_sensitivity[1] && !menu_sensitivity[2]);
 }
 
+static void test_mapping_gate(void)
+{
+    App app = {0};
+    PagePressPreference unknown = PAGEPRESS_PREFERENCE_UNKNOWN;
+    view_uri = frame_uri = SITE_URL;
+    assert(mapping_gate(&app, true, true, unknown) == INPUT_GATE_UNFOCUSED);
+    app.focused = true;
+    app.menu_open = true;
+    assert(mapping_gate(&app, true, true, unknown) == INPUT_GATE_MENU);
+    app.menu_open = false;
+    assert(mapping_gate(&app, false, true, unknown) == INPUT_GATE_AWAKE_UNCONFIRMED);
+    assert(mapping_gate(&app, true, true, PAGEPRESS_PREFERENCE_DISABLED) ==
+           INPUT_GATE_PREFERENCE_DISABLED);
+    assert(mapping_gate(&app, true, false, unknown) == INPUT_GATE_DOCUMENT_UNVERIFIED);
+    app.loaded = true;
+    menu_availability[2] = false;
+    assert(mapping_gate(&app, true, false, unknown) == INPUT_GATE_CONTROLS_UNRECOGNIZED);
+    menu_availability[2] = true;
+    assert(mapping_gate(&app, true, false, unknown) == INPUT_GATE_CONTROLS_UNAVAILABLE);
+    assert(mapping_gate(&app, true, true, unknown) == INPUT_GATE_READY);
+}
+
+static void test_reader_diagnostic_codes(void)
+{
+    App app = {0};
+    bool ready = false;
+    assert(decode_reader_status(&app, 142407.0, &ready) && ready);
+    assert(app.adapter_status_known && app.adapter_status_code == 42407);
+    assert(decode_reader_status(&app, 10003.0, &ready) && !ready);
+    assert(app.adapter_status_code == 10003);
+    assert(!decode_reader_status(&app, -1.0, &ready));
+    assert(!decode_reader_status(&app, 200000.0, &ready));
+    assert(!decode_reader_status(&app, 14000.5, &ready));
+    assert(!decode_reader_status(&app, 13900.0, &ready));
+}
+
+static void test_whisper_touch_title(void)
+{
+    App app = {0};
+    app.options.awake_file = "/";
+    app.focused = app.loaded = true;
+    view_uri = frame_uri = SITE_URL;
+    reading = true;
+    title_changes = 0;
+    assert(poll_reader(&app)); /* Native/system input also requests stock routing. */
+    assert(app.whisper_touch_enabled && title_changes == 1);
+    assert(!strcmp(window_title, APP_TITLE_WT_ON));
+    assert(poll_reader(&app) && title_changes == 1);
+    app.menu_open = true;
+    assert(poll_reader(&app));
+    assert(!app.whisper_touch_enabled && title_changes == 2);
+    assert(!strcmp(window_title, APP_TITLE_WT_OFF));
+    app.menu_open = false;
+    assert(poll_reader(&app) && app.whisper_touch_enabled && title_changes == 3);
+    app.focused = false;
+    assert(poll_reader(&app) && !app.whisper_touch_enabled && title_changes == 4);
+    app.focused = true;
+    reading = false;
+    assert(poll_reader(&app) && title_changes == 4);
+    reading = true;
+    app.options.awake_file = "/nonexistent/weread-awake";
+    assert(poll_reader(&app) && title_changes == 4);
+}
+
+static void test_native_menu(void)
+{
+    App app = {0};
+    app.view = &main_frame_value;
+    app.menu = &test_widgets[6];
+    app.menu_handle = &test_widgets[7];
+    app.menu_close = &test_widgets[8];
+    app.menu_exit = &test_widgets[9];
+    app.reader_area = &test_widgets[10];
+    for (size_t i = 0; i < 3; ++i) app.actions[i] = &test_widgets[i];
+    app.focused = true;
+    app.running = true;
+    view_uri = frame_uri = SITE_URL;
+    evaluations = 0;
+
+    /* The handle and exit work independently of a loaded or recognized site. */
+    on_menu_handle(app.menu_handle, &app);
+    assert(app.menu_open && menu_page == 1 && reader_above);
+    assert(!menu_sensitivity[0] && !menu_sensitivity[1] && !menu_sensitivity[2]);
+    assert(on_reader_area_press(app.reader_area, NULL, &app));
+    assert(on_reader_area_release(app.reader_area, NULL, &app));
+    assert(!app.menu_open && menu_page == 0 && !reader_above && focused_widget == app.view);
+    assert(!on_reader_area_press(app.reader_area, NULL, &app));
+    assert(!on_reader_area_release(app.reader_area, NULL, &app));
+
+    on_menu_handle(app.menu_handle, &app);
+    on_menu_action(app.menu_close, &app);
+    assert(!app.menu_open && evaluations == 0);
+    app.loaded = true;
+    menu_availability[0] = menu_availability[1] = menu_availability[2] = true;
+    on_menu_handle(app.menu_handle, &app);
+    assert(menu_sensitivity[0] && menu_sensitivity[1] && menu_sensitivity[2]);
+    on_menu_action(app.actions[0], &app);
+    assert(!app.menu_open && evaluations == 1 && strstr(executed_script, ".bookshelf()"));
+
+    on_menu_handle(app.menu_handle, &app);
+    on_focus_out(app.window, NULL, &app);
+    assert(!app.menu_open && !reader_above);
+    app.loaded = false;
+    on_menu_handle(app.menu_handle, &app);
+    int old_quits = quits;
+    on_menu_action(app.menu_exit, &app);
+    assert(!app.menu_open && quits == old_quits + 1);
+    quits = old_quits;
+}
+
 static void test_document_failure(void)
 {
     App app = {0};
     app.running = true;
     app.view = &main_frame_value;
+    app.reader_area = app.view;
+    app.menu = &test_widgets[6];
     app.error_panel = &test_widgets[3];
     app.error_retry = &test_widgets[4];
     app.error_compat = &test_widgets[5];
@@ -411,6 +562,8 @@ static void test_document_ready_before_finish(void)
 {
     App app = {0};
     app.view = &main_frame_value;
+    app.reader_area = app.view;
+    app.menu = &test_widgets[6];
     app.error_panel = &test_widgets[3];
     app.error_retry = &test_widgets[4];
     app.error_compat = &test_widgets[5];
@@ -488,6 +641,62 @@ static void test_revocation(const char *valid, const char *empty,
     assert(stock_certificate_revoked(&value, 1, &value, 1, 1));
 }
 
+static void write_preference(const char *path, const char *value)
+{
+    FILE *file = fopen(path, "wb");
+    assert(file && fputs(value, file) >= 0 && fclose(file) == 0);
+}
+
+static void test_pagepress_preference(const char *directory)
+{
+    App app = {0};
+    char *preference_file = app_path(directory, "/preference");
+    app.options.preference_file = preference_file;
+    app.preference_request = app_path(preference_file, ".request");
+    app.options.awake_file = "/";
+    app.options.mapped_input = true;
+    app.focused = app.loaded = true;
+    app.fsr = (FsrInput *)&test_widgets[10];
+    view_uri = frame_uri = SITE_URL;
+    reading = true;
+    assert(read_pagepress_preference(&app) == PAGEPRESS_PREFERENCE_UNKNOWN);
+    write_preference(preference_file, "enabled\n");
+    assert(read_pagepress_preference(&app) == PAGEPRESS_PREFERENCE_ENABLED);
+    assert(poll_reader(&app) && raw_active && app.whisper_touch_enabled);
+    assert(publish_ready(app.preference_request));
+    assert(read_pagepress_preference(&app) == PAGEPRESS_PREFERENCE_UNKNOWN);
+    assert(poll_reader(&app) && !raw_active && app.whisper_touch_enabled);
+    assert(unlink(app.preference_request) == 0);
+    write_preference(preference_file, "disabled\n");
+    assert(read_pagepress_preference(&app) == PAGEPRESS_PREFERENCE_DISABLED);
+    assert(poll_reader(&app) && !raw_active && !app.whisper_touch_enabled);
+    KeyEvent key = {0};
+    key.keyval = GDK_PAGE_DOWN;
+    key.time = 1;
+    evaluations = 0;
+    assert(!on_key_press(NULL, &key, &app) && evaluations == 0);
+    key.time++;
+    assert(!on_key_release(NULL, &key, &app));
+    write_preference(preference_file, "unknown\n");
+    assert(read_pagepress_preference(&app) == PAGEPRESS_PREFERENCE_UNKNOWN);
+    key.time++;
+    assert(on_key_press(NULL, &key, &app) && evaluations == 1);
+    key.time++;
+    assert(on_key_release(NULL, &key, &app));
+    write_preference(preference_file, "enabled\njunk");
+    assert(read_pagepress_preference(&app) == PAGEPRESS_PREFERENCE_UNKNOWN);
+
+    write_preference(preference_file, "enabled\n");
+    refresh_preference_after_focus(&app, true);
+    assert(access(preference_file, F_OK) != 0);
+    assert(access(app.preference_request, F_OK) == 0);
+    assert(read_pagepress_preference(&app) == PAGEPRESS_PREFERENCE_UNKNOWN);
+    refresh_preference_after_focus(&app, false);
+    assert(access(app.preference_request, F_OK) != 0);
+    free(preference_file);
+    free(app.preference_request);
+}
+
 static void test_files(const char *app_dir)
 {
     char *source = read_adapter(app_dir);
@@ -532,6 +741,7 @@ static void test_files(const char *app_dir)
     assert(unlink(ready) == 0);
     assert(!awake_for_mapping(&app));
     assert(unlink(cookie) == 0);
+    test_pagepress_preference(directory);
     assert(rmdir(directory) == 0);
     free(cookie); free(alias); free(ready);
 }
@@ -555,6 +765,15 @@ static void test_options(void)
     memset(&options, 0, sizeof(options));
     run[3] = "relative";
     assert(!parse_options(12, run, &options));
+    char *preference_run[] = {
+        "host", "--run", "--app-dir", "/app", "--cookie-file", "/cookies",
+        "--ready-file", "/ready", "--pagepress-preference-file", "/pref", NULL
+    };
+    memset(&options, 0, sizeof(options));
+    assert(parse_options(10, preference_run, &options) && !strcmp(options.preference_file, "/pref"));
+    preference_run[9] = "relative";
+    memset(&options, 0, sizeof(options));
+    assert(!parse_options(10, preference_run, &options));
 }
 
 int main(int argc, char **argv)
@@ -567,6 +786,10 @@ int main(int argc, char **argv)
     test_keys();
     test_mapped_key_ownership();
     test_menu_availability();
+    test_mapping_gate();
+    test_reader_diagnostic_codes();
+    test_whisper_touch_title();
+    test_native_menu();
     test_document_failure();
     test_document_ready_before_finish();
     test_revocation(argv[2], argv[3], argv[4], argv[5]);

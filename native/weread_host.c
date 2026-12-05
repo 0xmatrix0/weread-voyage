@@ -26,8 +26,10 @@
 #define INK_HOST "ink.weread.qq.com"
 #define READER_HOST "weread.qq.com"
 #define APP_TITLE "L:A_N:application_ID:com.github.wereadvoyage.reader_PC:N_O:U"
-#define TOP_TAP_HEIGHT 48
-#define MENU_HEIGHT 76
+#define APP_TITLE_WT_OFF APP_TITLE "_WT:false_WTPB:false_WTNB:false"
+#define APP_TITLE_WT_ON APP_TITLE "_WT:true_WTPB:true_WTNB:true"
+#define MENU_HEIGHT 64
+#define ERROR_BUTTON_HEIGHT 76
 #define MAX_SCRIPT_BYTES (256 * 1024)
 #define LOAD_TIMEOUT_US (INT64_C(60) * 1000 * 1000)
 #define EXIT_TLS_UNAVAILABLE 3
@@ -59,7 +61,7 @@ typedef struct {
 
 enum {
     GTK_WINDOW_TOPLEVEL = 0,
-    GTK_WINDOW_POPUP = 1,
+    GTK_RELIEF_NONE = 2,
     GDK_BUTTON_PRESS_MASK = 1 << 8,
     GDK_BUTTON_RELEASE_MASK = 1 << 9,
     GDK_PAGE_UP = 0xff55,
@@ -76,14 +78,9 @@ enum {
     F(Widget *, gtk_window_new, (int)) \
     F(void, gtk_window_set_title, (Widget *, const char *)) \
     F(void, gtk_window_set_decorated, (Widget *, Bool)) \
-    F(void, gtk_window_set_accept_focus, (Widget *, Bool)) \
-    F(void, gtk_window_set_transient_for, (Widget *, Widget *)) \
     F(void, gtk_window_set_default_size, (Widget *, int, int)) \
-    F(void, gtk_window_set_keep_above, (Widget *, Bool)) \
     F(void, gtk_window_fullscreen, (Widget *)) \
     F(void, gtk_window_present, (Widget *)) \
-    F(void, gtk_window_move, (Widget *, int, int)) \
-    F(void, gtk_window_resize, (Widget *, int, int)) \
     F(void, gtk_container_add, (Widget *, Widget *)) \
     F(void, gtk_container_set_border_width, (Widget *, UInt)) \
     F(Widget *, gtk_hbox_new, (Bool, int)) \
@@ -92,6 +89,15 @@ enum {
     F(void, gtk_label_set_line_wrap, (Widget *, Bool)) \
     F(void, gtk_box_pack_start, (Widget *, Widget *, Bool, Bool, UInt)) \
     F(Widget *, gtk_button_new_with_label, (const char *)) \
+    F(void, gtk_button_set_relief, (Widget *, int)) \
+    F(Widget *, gtk_notebook_new, (void)) \
+    F(void, gtk_notebook_set_show_tabs, (Widget *, Bool)) \
+    F(void, gtk_notebook_set_show_border, (Widget *, Bool)) \
+    F(int, gtk_notebook_append_page, (Widget *, Widget *, Widget *)) \
+    F(void, gtk_notebook_set_current_page, (Widget *, int)) \
+    F(Widget *, gtk_event_box_new, (void)) \
+    F(void, gtk_event_box_set_visible_window, (Widget *, Bool)) \
+    F(void, gtk_event_box_set_above_child, (Widget *, Bool)) \
     F(void, gtk_widget_set_size_request, (Widget *, int, int)) \
     F(void, gtk_widget_set_sensitive, (Widget *, Bool)) \
     F(void, gtk_widget_add_events, (Widget *, int)) \
@@ -100,13 +106,9 @@ enum {
     F(void, gtk_widget_hide, (Widget *)) \
     F(void, gtk_widget_destroy, (Widget *)) \
     F(void, gtk_widget_grab_focus, (Widget *)) \
-    F(void *, gtk_widget_get_window, (Widget *)) \
     F(void *, gdk_screen_get_default, (void)) \
     F(int, gdk_screen_get_width, (void *)) \
     F(int, gdk_screen_get_height, (void *)) \
-    F(int, gdk_window_get_origin, (void *, int *, int *)) \
-    F(void, gdk_drawable_get_size, (void *, int *, int *)) \
-    F(Bool, gdk_event_get_coords, (Event *, double *, double *)) \
     F(unsigned long, g_signal_connect_data, (void *, const char *, Callback, void *, void *, int)) \
     F(UInt, g_timeout_add, (UInt, Bool (*)(void *), void *)) \
     F(int64_t, g_get_monotonic_time, (void)) \
@@ -148,7 +150,11 @@ enum {
     F(void *, soup_session_get_feature, (void *, Type))
 
 #define DECLARE(ret, name, params) ret (*name) params;
-static struct { API_LIST(DECLARE) } api;
+static struct {
+    API_LIST(DECLARE)
+    bool (*JSValueIsNumber)(void *, void *);
+    double (*JSValueToNumber)(void *, void *, void **);
+} api;
 #undef DECLARE
 
 static bool load_system_libraries(void)
@@ -181,6 +187,12 @@ static bool load_system_libraries(void)
     }
     API_LIST(LOAD)
 #undef LOAD
+    /* Optional diagnostic-only API. The normal reader can still operate on
+     * a build without these JavaScriptCore number conversions. */
+    api.JSValueIsNumber = (__typeof__(api.JSValueIsNumber))
+        dlsym(RTLD_DEFAULT, "JSValueIsNumber");
+    api.JSValueToNumber = (__typeof__(api.JSValueToNumber))
+        dlsym(RTLD_DEFAULT, "JSValueToNumber");
     return true;
 }
 
@@ -555,11 +567,30 @@ static void key_release(KeyState *key, uint32_t time)
     key->release_time = time;
 }
 
+typedef enum {
+    INPUT_GATE_UNREPORTED,
+    INPUT_GATE_UNFOCUSED,
+    INPUT_GATE_MENU,
+    INPUT_GATE_AWAKE_UNCONFIRMED,
+    INPUT_GATE_PREFERENCE_DISABLED,
+    INPUT_GATE_DOCUMENT_UNVERIFIED,
+    INPUT_GATE_CONTROLS_UNRECOGNIZED,
+    INPUT_GATE_CONTROLS_UNAVAILABLE,
+    INPUT_GATE_READY
+} InputGate;
+
+typedef enum {
+    PAGEPRESS_PREFERENCE_UNKNOWN,
+    PAGEPRESS_PREFERENCE_ENABLED,
+    PAGEPRESS_PREFERENCE_DISABLED
+} PagePressPreference;
+
 typedef struct {
     const char *app_dir;
     const char *cookie_file;
     const char *ready_file;
     const char *awake_file;
+    const char *preference_file;
     bool mapped_input;
     bool probe;
 } Options;
@@ -573,11 +604,16 @@ typedef struct {
     Widget *error_retry;
     Widget *error_compat;
     Widget *menu;
+    Widget *menu_handle;
+    Widget *menu_close;
+    Widget *menu_exit;
+    Widget *reader_area;
     Widget *actions[3];
     FsrInput *fsr;
     char *adapter_source;
     char *diagnostics_marker;
     char *diagnostics_log;
+    char *preference_request;
     bool loaded;
     bool load_failed;
     bool request_started;
@@ -588,7 +624,14 @@ typedef struct {
     int64_t load_deadline;
     bool menu_open;
     bool focused;
-    bool consume_release;
+    bool reader_status_known;
+    bool reader_turn_ready;
+    bool adapter_status_known;
+    unsigned int adapter_status_code;
+    InputGate input_gate;
+    bool whisper_touch_enabled;
+    bool preference_reported;
+    PagePressPreference preference;
     bool ready;
     bool running;
     bool failed;
@@ -624,18 +667,26 @@ static bool official_document(App *app)
     "(h!=='" INK_HOST "'&&h!=='" READER_HOST "')||(location.port&&location.port!=='443'))return;"
 
 static const char *const action_scripts[] = {
-    "(function(){" OFFICIAL_JS_GUARD "if(window.__wereadVoyageReader)window.__wereadVoyageReader.bookshelf();})();",
-    "(function(){" OFFICIAL_JS_GUARD "if(window.__wereadVoyageReader)window.__wereadVoyageReader.contents();})();",
-    "(function(){" OFFICIAL_JS_GUARD "var a=window.__wereadVoyageReader;if(a){if(a.isToolbarShown())a.hideToolbar();else a.showToolbar();}})();",
-    "(function(){" OFFICIAL_JS_GUARD "var a=window.__wereadVoyageReader;if(a&&a.isReading()&&!a.hasOverlay())a.turnPage('previous');})();",
-    "(function(){" OFFICIAL_JS_GUARD "var a=window.__wereadVoyageReader;if(a&&a.isReading()&&!a.hasOverlay())a.turnPage('next');})();"
+    "(function(){" OFFICIAL_JS_GUARD "var a=window.__wereadVoyageReader;return !!(a&&a.bookshelf());})();",
+    "(function(){" OFFICIAL_JS_GUARD "var a=window.__wereadVoyageReader;return !!(a&&a.contents());})();",
+    "(function(){" OFFICIAL_JS_GUARD "var a=window.__wereadVoyageReader;"
+    "return !!(a&&(a.isToolbarShown()?a.hideToolbar():a.showToolbar()));})();",
+    "(function(){" OFFICIAL_JS_GUARD "var a=window.__wereadVoyageReader;"
+    "return !!(a&&a.isReading()&&!a.hasOverlay()&&a.turnPage('previous'));})();",
+    "(function(){" OFFICIAL_JS_GUARD "var a=window.__wereadVoyageReader;"
+    "return !!(a&&a.isReading()&&!a.hasOverlay()&&a.turnPage('next'));})();"
 };
 
 /* The optional diagnostics use fixed local event labels and timestamps only. */
+static bool diagnostics_enabled(App *app)
+{
+    return app->diagnostics_marker && app->diagnostics_log &&
+           access(app->diagnostics_marker, F_OK) == 0;
+}
+
 static void log_event(App *app, const char *label)
 {
-    if (!app->diagnostics_marker || !app->diagnostics_log ||
-        access(app->diagnostics_marker, F_OK) != 0) return;
+    if (!diagnostics_enabled(app)) return;
     int fd = open(app->diagnostics_log,
                   O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_NONBLOCK, 0600);
     if (fd < 0) return;
@@ -655,6 +706,23 @@ static void log_event(App *app, const char *label)
     close(fd);
 }
 
+/* The stock Voyage window manager reads these title properties and
+ * forwards PagePress as X11 PageUp/PageDown. Change only on eligibility
+ * transitions, leaving the native user preference and ASR mode to stock. */
+static void set_whisper_touch(App *app, bool enabled)
+{
+    if (app->whisper_touch_enabled == enabled) return;
+    app->whisper_touch_enabled = enabled;
+    api.gtk_window_set_title(app->window, enabled ? APP_TITLE_WT_ON : APP_TITLE_WT_OFF);
+    log_event(app, enabled ? "input wm-whisper-touch=enabled" :
+                            "input wm-whisper-touch=disabled");
+}
+
+static void on_fsr_log(void *data, const char *message)
+{
+    log_event(data, message);
+}
+
 static void log_direction(App *app, int direction, const char *source)
 {
     if (!app->diagnostics_marker) return;
@@ -664,32 +732,44 @@ static void log_direction(App *app, int direction, const char *source)
     log_event(app, label);
 }
 
-static void perform_action(App *app, unsigned int action)
-{
-    if (official_document(app))
-        api.webkit_web_view_execute_script(app->view, action_scripts[action]);
-}
-
 /* Poll only local UI state using fixed code. It cannot invoke anything native.
  * A positive result is used exclusively to enable the user-configured PagePress
  * adapter while the native window is still focused and the menu is closed. */
+static void *evaluate_main_value(App *app, const char *script, void **context)
+{
+    *context = api.webkit_web_frame_get_global_context(
+        api.webkit_web_view_get_main_frame(app->view));
+    if (!*context) return NULL;
+    void *source = api.JSStringCreateWithUTF8CString(script);
+    if (!source) return NULL;
+    void *exception = NULL;
+    void *value = api.JSEvaluateScript(*context, source, NULL, NULL, 1, &exception);
+    api.JSStringRelease(source);
+    return exception ? NULL : value;
+}
+
 static bool evaluate_main_boolean(App *app, const char *script)
 {
-    void *context = api.webkit_web_frame_get_global_context(
-        api.webkit_web_view_get_main_frame(app->view));
-    if (!context) return false;
-    void *source = api.JSStringCreateWithUTF8CString(script);
-    if (!source) return false;
-    void *exception = NULL;
-    void *value = api.JSEvaluateScript(context, source, NULL, NULL, 1, &exception);
-    api.JSStringRelease(source);
-    return !exception && value && api.JSValueIsBoolean(context, value) &&
+    void *context;
+    void *value = evaluate_main_value(app, script, &context);
+    return value && api.JSValueIsBoolean(context, value) &&
            api.JSValueToBoolean(context, value);
 }
 
 static bool evaluate_boolean(App *app, const char *script)
 {
     return official_document(app) && evaluate_main_boolean(app, script);
+}
+
+static bool perform_action(App *app, unsigned int action)
+{
+    static const char *const names[] = {"bookshelf", "contents", "more", "previous", "next"};
+    bool succeeded = evaluate_boolean(app, action_scripts[action]);
+    char label[64];
+    snprintf(label, sizeof(label), "action %s result=%s", names[action],
+             succeeded ? "accepted" : "unavailable");
+    log_event(app, label);
+    return succeeded;
 }
 
 static bool reader_can_turn(App *app)
@@ -702,9 +782,145 @@ static bool reader_can_turn(App *app)
     return evaluate_boolean(app, script);
 }
 
+/* Encode only allowlisted reason/recognition values and bounded counts.
+ * With diagnostics enabled the same refresh also reports turn readiness,
+ * so the device does not need another periodic DOM scan. */
+static bool decode_reader_status(App *app, double number, bool *turn_ready)
+{
+    static const char *const reasons[] = {
+        "unavailable", "unrecognized-toolbar", "toolbar-shown", "controls-incomplete",
+        "toolbar-folded", "layout-unconfirmed", "page-interaction", "adapter-unavailable"
+    };
+    static const char *const methods[] = {"none", "semantic", "geometry"};
+    if (!(number >= 0 && number <= 172799)) return false;
+    unsigned int encoded = (unsigned int)number;
+    if (number != (double)encoded) return false;
+    bool ready = encoded >= 100000;
+    unsigned int code = encoded % 100000;
+    unsigned int reason = code / 10000;
+    unsigned int method = (code / 1000) % 10;
+    unsigned int matched = (code / 100) % 10;
+    unsigned int groups = code % 100;
+    if (reason >= sizeof(reasons) / sizeof(reasons[0]) ||
+        method >= sizeof(methods) / sizeof(methods[0]) || matched > 7) return false;
+    *turn_ready = ready;
+    if (!app->adapter_status_known || app->adapter_status_code != code) {
+        app->adapter_status_known = true;
+        app->adapter_status_code = code;
+        char label[100];
+        snprintf(label, sizeof(label), "reader discovery reason=%s method=%s matched=%u groups=%u",
+                 reasons[reason], methods[method], matched, groups);
+        log_event(app, label);
+    }
+    return true;
+}
+
+static bool poll_reader_ready(App *app)
+{
+    static const char diagnostic_script[] =
+        "(function(){" OFFICIAL_JS_GUARD
+        "var a=window.__wereadVoyageReader;if(!a)return 0;var s=a.refresh();"
+        "var reasons=['','unrecognized-toolbar','toolbar-shown','controls-incomplete',"
+        "'toolbar-folded','layout-unconfirmed','page-interaction','adapter-unavailable'];"
+        "var reason=0;for(var i=1;i<reasons.length;i++)if(s.reason===reasons[i])reason=i;"
+        "var method=s.recognition==='semantic'?1:(s.recognition==='geometry'?2:0);"
+        "var matched=typeof s.matchedControls==='number'?s.matchedControls:0;"
+        "var groups=typeof s.candidateGroups==='number'?s.candidateGroups:0;"
+        "if(matched<0||matched>7||matched%1!==0||groups<0||groups>99||groups%1!==0)return -1;"
+        "var ready=s.recognized&&s.canPageTurn&&!a.hasOverlay()&&!document.hidden&&!document.webkitHidden;"
+        "return (ready?100000:0)+reason*10000+method*1000+matched*100+groups;})();";
+    if (diagnostics_enabled(app) && official_document(app) &&
+        api.JSValueIsNumber && api.JSValueToNumber) {
+        void *context, *exception = NULL;
+        void *value = evaluate_main_value(app, diagnostic_script, &context);
+        if (value && api.JSValueIsNumber(context, value)) {
+            double number = api.JSValueToNumber(context, value, &exception);
+            bool ready;
+            if (!exception && decode_reader_status(app, number, &ready)) return ready;
+        }
+    } else {
+        app->adapter_status_known = false;
+    }
+    return reader_can_turn(app);
+}
+
 static bool awake_for_mapping(App *app)
 {
     return app->options.awake_file && access(app->options.awake_file, F_OK) == 0;
+}
+
+static PagePressPreference read_pagepress_preference(App *app)
+{
+    if (!app->options.preference_file ||
+        (app->preference_request && access(app->preference_request, F_OK) == 0))
+        return PAGEPRESS_PREFERENCE_UNKNOWN;
+    int fd = open(app->options.preference_file, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return PAGEPRESS_PREFERENCE_UNKNOWN;
+    char value[16];
+    ssize_t length = read(fd, value, sizeof(value) - 1);
+    close(fd);
+    if (length <= 0 || length >= (ssize_t)sizeof(value) - 1)
+        return PAGEPRESS_PREFERENCE_UNKNOWN;
+    if (value[length - 1] == '\n') --length;
+    if (length == 7 && !memcmp(value, "enabled", 7)) return PAGEPRESS_PREFERENCE_ENABLED;
+    if (length == 8 && !memcmp(value, "disabled", 8)) return PAGEPRESS_PREFERENCE_DISABLED;
+    return PAGEPRESS_PREFERENCE_UNKNOWN;
+}
+
+static void report_preference(App *app, PagePressPreference preference)
+{
+    static const char *const names[] = {"unknown", "enabled", "disabled"};
+    if (app->preference_reported && app->preference == preference) return;
+    app->preference_reported = true;
+    app->preference = preference;
+    char label[64];
+    snprintf(label, sizeof(label), "input preference=%s", names[preference]);
+    log_event(app, label);
+}
+
+static void refresh_preference_after_focus(App *app, bool request)
+{
+    if (!app->options.preference_file) return;
+    unlink(app->options.preference_file);
+    if (app->preference_request) {
+        if (request) {
+            int fd = open(app->preference_request,
+                          O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+            if (fd >= 0) close(fd);
+        } else {
+            unlink(app->preference_request);
+        }
+    }
+    report_preference(app, PAGEPRESS_PREFERENCE_UNKNOWN);
+}
+
+static InputGate mapping_gate(App *app, bool awake, bool turn_ready,
+                              PagePressPreference preference)
+{
+    static const char recognized_script[] =
+        "(function(){" OFFICIAL_JS_GUARD
+        "var a=window.__wereadVoyageReader;return !!(a&&a.isReading());})();";
+    if (!app->focused) return INPUT_GATE_UNFOCUSED;
+    if (app->menu_open) return INPUT_GATE_MENU;
+    if (!awake) return INPUT_GATE_AWAKE_UNCONFIRMED;
+    if (preference == PAGEPRESS_PREFERENCE_DISABLED) return INPUT_GATE_PREFERENCE_DISABLED;
+    if (!official_document(app)) return INPUT_GATE_DOCUMENT_UNVERIFIED;
+    if (turn_ready) return INPUT_GATE_READY;
+    return evaluate_boolean(app, recognized_script) ?
+        INPUT_GATE_CONTROLS_UNAVAILABLE : INPUT_GATE_CONTROLS_UNRECOGNIZED;
+}
+
+static void report_input_gate(App *app, InputGate gate)
+{
+    static const char *const names[] = {
+        "", "unfocused", "menu-open", "awake-unconfirmed", "preference-disabled",
+        "document-unverified", "controls-unrecognized", "controls-unavailable", "ready"
+    };
+    if (!app->options.mapped_input || app->input_gate == gate) return;
+    app->input_gate = gate;
+    char label[64];
+    snprintf(label, sizeof(label), "input gate=%s", names[gate]);
+    log_event(app, label);
 }
 
 static void suspend_fsr(App *app)
@@ -722,11 +938,24 @@ static void suspend_fsr(App *app)
 static Bool poll_reader(void *data)
 {
     App *app = data;
-    bool eligible = app->focused && !app->menu_open && reader_can_turn(app) &&
-                    awake_for_mapping(app);
+    bool turn_ready = app->focused && !app->menu_open && poll_reader_ready(app);
+    if (app->loaded && app->focused && !app->menu_open &&
+        (!app->reader_status_known || app->reader_turn_ready != turn_ready)) {
+        app->reader_status_known = true;
+        app->reader_turn_ready = turn_ready;
+        log_event(app, turn_ready ? "reader turn-ready=1" : "reader turn-ready=0");
+    }
+    bool awake = awake_for_mapping(app);
+    PagePressPreference preference = read_pagepress_preference(app);
+    report_preference(app, preference);
+    bool eligible = turn_ready && awake && preference != PAGEPRESS_PREFERENCE_DISABLED;
+    set_whisper_touch(app, eligible);
+    if (app->options.mapped_input)
+        report_input_gate(app, mapping_gate(app, awake, turn_ready, preference));
     if (app->fsr) {
         bool was_active = fsr_input_is_active(app->fsr);
-        bool active = fsr_input_set_active(app->fsr, eligible);
+        bool active = fsr_input_set_active(app->fsr,
+            eligible && preference == PAGEPRESS_PREFERENCE_ENABLED);
         if (was_active != active) {
             memset(app->keys, 0, sizeof(app->keys));
             log_event(app, active ? "input evdev-grabbed" : "input evdev-released");
@@ -738,8 +967,14 @@ static Bool poll_reader(void *data)
 static void on_fsr_turn(void *data, int direction)
 {
     App *app = data;
-    if (!app->focused || app->menu_open || !awake_for_mapping(app) ||
-        !reader_can_turn(app)) {
+    PagePressPreference preference = read_pagepress_preference(app);
+    report_preference(app, preference);
+    bool awake = awake_for_mapping(app);
+    bool turn_ready = app->focused && !app->menu_open && awake && reader_can_turn(app);
+    InputGate gate = mapping_gate(app, awake, turn_ready, preference);
+    report_input_gate(app, gate);
+    if (gate != INPUT_GATE_READY || preference != PAGEPRESS_PREFERENCE_ENABLED) {
+        if (gate != INPUT_GATE_READY) set_whisper_touch(app, false);
         suspend_fsr(app);
         return;
     }
@@ -759,32 +994,59 @@ static void set_actions(App *app)
         "(function(){" OFFICIAL_JS_GUARD "var a=window.__wereadVoyageReader;"
         "return !!(a&&a.refresh().recognized&&!a.hasOverlay());})();"
     };
-    for (size_t i = 0; i < sizeof(checks) / sizeof(checks[0]); ++i)
-        api.gtk_widget_set_sensitive(app->actions[i], evaluate_boolean(app, checks[i]));
+    bool available[3];
+    for (size_t i = 0; i < sizeof(checks) / sizeof(checks[0]); ++i) {
+        available[i] = evaluate_boolean(app, checks[i]);
+        api.gtk_widget_set_sensitive(app->actions[i], available[i]);
+    }
+    if (app->menu_open) {
+        char label[80];
+        snprintf(label, sizeof(label), "menu controls bookshelf=%d contents=%d more=%d",
+                 available[0], available[1], available[2]);
+        log_event(app, label);
+    }
 }
 
+/* Both native menu pages occupy one fixed-height slot in the same
+ * GtkWindow. The input-only EventBox above the book consumes outside
+ * touches while the menu is open without painting over the book. */
 static void show_menu(App *app)
 {
-    void *window = api.gtk_widget_get_window(app->view);
-    if (!window) return;
-    int x = 0, y = 0, width = 0, height = 0;
-    api.gdk_window_get_origin(window, &x, &y);
-    api.gdk_drawable_get_size(window, &width, &height);
-    if (width <= 0 || height < MENU_HEIGHT) return;
-    set_actions(app);
+    if (app->menu_open || app->error_visible) return;
     app->menu_open = true;
+    report_input_gate(app, INPUT_GATE_MENU);
+    set_whisper_touch(app, false);
     suspend_fsr(app);
-    api.gtk_window_move(app->menu, x, y);
-    api.gtk_window_resize(app->menu, width, MENU_HEIGHT);
-    api.gtk_widget_show_all(app->menu);
+    api.gtk_event_box_set_above_child(app->reader_area, 1);
+    set_actions(app);
+    api.gtk_notebook_set_current_page(app->menu, 1);
+    log_event(app, "menu opened");
 }
 
 static void hide_menu(App *app)
 {
-    if (app->menu_open) {
-        app->menu_open = false;
-        api.gtk_widget_hide(app->menu);
-    }
+    if (!app->menu_open) return;
+    app->menu_open = false;
+    api.gtk_event_box_set_above_child(app->reader_area, 0);
+    api.gtk_notebook_set_current_page(app->menu, 0);
+    if (!app->error_visible && app->focused) api.gtk_widget_grab_focus(app->view);
+    log_event(app, "menu closed");
+}
+
+static void on_menu_handle(Widget *button, void *data)
+{
+    (void)button;
+    App *app = data;
+    log_event(app, "menu handle clicked");
+    show_menu(app);
+}
+
+static Bool on_menu_press(Widget *button, Event *event, void *data)
+{
+    (void)event;
+    App *app = data;
+    log_event(app, button == app->menu_handle ? "menu handle press" : "menu button press");
+    return 0; /* GtkButton's own click handling remains active. */
 }
 
 static void show_load_error(App *app, const char *diagnostic)
@@ -797,11 +1059,13 @@ static void show_load_error(App *app, const char *diagnostic)
     app->adapter_injected = false;
     app->load_deadline = 0;
     hide_menu(app);
+    set_whisper_touch(app, false);
     suspend_fsr(app);
     set_actions(app);
     log_event(app, diagnostic);
     api.webkit_web_view_stop_loading(app->view);
-    api.gtk_widget_hide(app->view);
+    api.gtk_widget_hide(app->menu);
+    api.gtk_widget_hide(app->reader_area);
     api.gtk_widget_show_all(app->error_panel);
     api.gtk_widget_grab_focus(app->error_retry);
 }
@@ -810,13 +1074,17 @@ static void start_site_load(App *app)
 {
     app->error_visible = false;
     app->loaded = false;
+    app->reader_status_known = false;
+    app->adapter_status_known = false;
     app->load_failed = false;
     app->committed = false;
     app->adapter_injected = false;
     app->request_started = true;
     app->load_deadline = api.g_get_monotonic_time() + LOAD_TIMEOUT_US;
     api.gtk_widget_hide(app->error_panel);
-    api.gtk_widget_show_all(app->view);
+    api.gtk_widget_show_all(app->menu);
+    api.gtk_notebook_set_current_page(app->menu, 0);
+    api.gtk_widget_show_all(app->reader_area);
     api.gtk_widget_grab_focus(app->view);
     api.webkit_web_view_load_uri(app->view, SITE_URL);
 }
@@ -836,47 +1104,46 @@ static void on_error_action(Widget *button, void *data)
     if (app->running) api.gtk_main_quit();
 }
 
-static Bool on_view_press(Widget *widget, Event *event, void *data)
-{
-    (void)widget;
-    App *app = data;
-    if (app->menu_open) {
-        hide_menu(app);
-        app->consume_release = true;
-        return 1;
-    }
-    app->consume_release = false;
-    double x, y;
-    if (api.gdk_event_get_coords(event, &x, &y) && y >= 0 && y < TOP_TAP_HEIGHT) {
-        show_menu(app);
-        app->consume_release = app->menu_open;
-        return app->menu_open;
-    }
-    return 0;
-}
-
-static Bool on_view_release(Widget *widget, Event *event, void *data)
+static Bool on_reader_area_press(Widget *widget, Event *event, void *data)
 {
     (void)widget;
     (void)event;
     App *app = data;
-    bool consumed = app->consume_release;
-    app->consume_release = false;
-    return consumed;
+    if (!app->menu_open) return 0;
+    log_event(app, "menu outside press");
+    return 1;
+}
+
+static Bool on_reader_area_release(Widget *widget, Event *event, void *data)
+{
+    (void)widget;
+    (void)event;
+    App *app = data;
+    if (!app->menu_open) return 0;
+    log_event(app, "menu outside dismissed");
+    hide_menu(app);
+    return 1;
 }
 
 static void on_menu_action(Widget *button, void *data)
 {
     App *app = data;
+    if (!app->menu_open) return;
     hide_menu(app);
-    app->consume_release = false;
+    if (button == app->menu_close) {
+        log_event(app, "menu collapse clicked");
+        return;
+    }
     for (unsigned int i = 0; i < 3; ++i) {
         if (button == app->actions[i]) {
             perform_action(app, i);
             return;
         }
     }
-    if (app->running) api.gtk_main_quit();
+    if (button == app->menu_exit && app->running) {
+        log_event(app, "menu exit clicked");
+        api.gtk_main_quit();
+    }
 }
 
 static Bool on_focus_in(Widget *widget, Event *event, void *data)
@@ -884,6 +1151,7 @@ static Bool on_focus_in(Widget *widget, Event *event, void *data)
     (void)widget;
     (void)event;
     App *app = data;
+    if (!app->focused) refresh_preference_after_focus(app, true);
     app->focused = true;
     log_event(app, "focus in");
     return 0;
@@ -894,10 +1162,12 @@ static Bool on_focus_out(Widget *widget, Event *event, void *data)
     (void)widget;
     (void)event;
     App *app = data;
+    if (app->focused) refresh_preference_after_focus(app, false);
     app->focused = false;
     log_event(app, "focus out");
+    report_input_gate(app, INPUT_GATE_UNFOCUSED);
+    set_whisper_touch(app, false);
     suspend_fsr(app);
-    app->consume_release = false;
     memset(app->keys, 0, sizeof(app->keys));
     hide_menu(app);
     return 0;
@@ -918,6 +1188,13 @@ static Bool on_key_press(Widget *widget, KeyEvent *event, void *data)
     if (direction < 0) return 0;
     KeyState *key = &app->keys[direction];
     int page_direction = direction == 0 ? -1 : 1;
+    PagePressPreference preference = PAGEPRESS_PREFERENCE_UNKNOWN;
+    if (app->options.mapped_input) {
+        preference = read_pagepress_preference(app);
+        report_preference(app, preference);
+        if (preference != PAGEPRESS_PREFERENCE_ENABLED) suspend_fsr(app);
+        if (preference == PAGEPRESS_PREFERENCE_DISABLED) set_whisper_touch(app, false);
+    }
     if (app->options.mapped_input &&
         fsr_input_block_system_key(app->fsr, page_direction, 1)) {
         memset(key, 0, sizeof(*key));
@@ -927,8 +1204,14 @@ static Bool on_key_press(Widget *widget, KeyEvent *event, void *data)
     if (!key_press(key, event->time))
         return key->owned || app->menu_open;
 
-    bool mapped = app->options.mapped_input && app->focused && !app->menu_open &&
-                  awake_for_mapping(app) && reader_can_turn(app);
+    bool mapped = false;
+    if (app->options.mapped_input) {
+        bool awake = awake_for_mapping(app);
+        bool turn_ready = app->focused && !app->menu_open && awake && reader_can_turn(app);
+        InputGate gate = mapping_gate(app, awake, turn_ready, preference);
+        report_input_gate(app, gate);
+        mapped = gate == INPUT_GATE_READY;
+    }
     key->owned = app->menu_open || mapped;
     if (app->focused && !app->menu_open) {
         const char *source = mapped ? "x11-mapped" :
@@ -1048,11 +1331,14 @@ static void on_load_start(Widget *view, void *frame, void *data)
     if (!main_frame(app, frame) || !app->request_started || app->error_visible) return;
     hide_menu(app);
     app->loaded = false;
+    app->reader_status_known = false;
+    app->adapter_status_known = false;
     app->load_failed = false;
     app->committed = false;
     app->adapter_injected = false;
     if (!app->load_deadline)
         app->load_deadline = api.g_get_monotonic_time() + LOAD_TIMEOUT_US;
+    set_whisper_touch(app, false);
     suspend_fsr(app);
     set_actions(app);
 }
@@ -1190,6 +1476,7 @@ static Bool poll_signals(void *data)
     if (power_changed) {
         power_changed = 0;
         if (!awake_for_mapping(app)) {
+            set_whisper_touch(app, false);
             suspend_fsr(app);
             memset(app->keys, 0, sizeof(app->keys));
             hide_menu(app);
@@ -1237,19 +1524,52 @@ static bool build_window(App *app)
     int height = api.gdk_screen_get_height(screen);
 
     app->window = api.gtk_window_new(GTK_WINDOW_TOPLEVEL);
-    app->menu = api.gtk_window_new(GTK_WINDOW_POPUP);
-    Widget *box = api.gtk_hbox_new(1, 4);
-    if (!app->window || !app->menu || !box) return false;
+    app->content_box = api.gtk_vbox_new(0, 0);
+    app->error_panel = api.gtk_vbox_new(0, 12);
+    app->menu = api.gtk_notebook_new();
+    app->menu_handle = api.gtk_button_new_with_label("菜单 / 退出");
+    app->reader_area = api.gtk_event_box_new();
+    Widget *menu_row = api.gtk_hbox_new(1, 0);
+    if (!app->window || !app->content_box || !app->error_panel || !app->menu ||
+        !app->menu_handle || !app->reader_area || !menu_row) return false;
 
-    api.gtk_window_set_title(app->window, APP_TITLE);
+    api.gtk_window_set_title(app->window, APP_TITLE_WT_OFF);
     api.gtk_window_set_decorated(app->window, 0);
     api.gtk_window_set_default_size(app->window, width, height);
     api.gtk_window_fullscreen(app->window);
-    app->content_box = api.gtk_vbox_new(0, 0);
-    app->error_panel = api.gtk_vbox_new(0, 12);
-    if (!app->content_box || !app->error_panel) return false;
     api.gtk_container_add(app->window, app->content_box);
-    api.gtk_box_pack_start(app->content_box, app->view, 1, 1, 0);
+
+    api.gtk_notebook_set_show_tabs(app->menu, 0);
+    api.gtk_notebook_set_show_border(app->menu, 0);
+    api.gtk_widget_set_size_request(app->menu_handle, -1, MENU_HEIGHT);
+    api.gtk_button_set_relief(app->menu_handle, GTK_RELIEF_NONE);
+    api.gtk_notebook_append_page(app->menu, app->menu_handle, NULL);
+    api.gtk_notebook_append_page(app->menu, menu_row, NULL);
+    api.gtk_box_pack_start(app->content_box, app->menu, 0, 1, 0);
+    CONNECT(app->menu_handle, "button-press-event", on_menu_press, app);
+    CONNECT(app->menu_handle, "clicked", on_menu_handle, app);
+
+    const char *const labels[] = {"收起", "书架", "目录", "更多", "退出阅读"};
+    for (size_t i = 0; i < sizeof(labels) / sizeof(labels[0]); ++i) {
+        Widget *button = api.gtk_button_new_with_label(labels[i]);
+        if (!button) return false;
+        api.gtk_widget_set_size_request(button, -1, MENU_HEIGHT);
+        api.gtk_box_pack_start(menu_row, button, 1, 1, 0);
+        if (i == 0) app->menu_close = button;
+        else if (i == 4) app->menu_exit = button;
+        else app->actions[i - 1] = button;
+        CONNECT(button, "button-press-event", on_menu_press, app);
+        CONNECT(button, "clicked", on_menu_action, app);
+    }
+
+    api.gtk_event_box_set_visible_window(app->reader_area, 0);
+    api.gtk_event_box_set_above_child(app->reader_area, 0);
+    api.gtk_widget_add_events(app->reader_area, GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK);
+    api.gtk_container_add(app->reader_area, app->view);
+    api.gtk_box_pack_start(app->content_box, app->reader_area, 1, 1, 0);
+    CONNECT(app->reader_area, "button-press-event", on_reader_area_press, app);
+    CONNECT(app->reader_area, "button-release-event", on_reader_area_release, app);
+
     api.gtk_box_pack_start(app->content_box, app->error_panel, 1, 1, 0);
     api.gtk_container_set_border_width(app->error_panel, 32);
     Widget *error_title = api.gtk_label_new("微信读书加载失败");
@@ -1264,33 +1584,13 @@ static bool build_window(App *app)
     for (size_t i = 0; i < sizeof(error_labels) / sizeof(error_labels[0]); ++i) {
         Widget *button = api.gtk_button_new_with_label(error_labels[i]);
         if (!button) return false;
-        api.gtk_widget_set_size_request(button, -1, MENU_HEIGHT);
+        api.gtk_widget_set_size_request(button, -1, ERROR_BUTTON_HEIGHT);
         api.gtk_box_pack_start(app->error_panel, button, 0, 0, 0);
         if (i == 0) app->error_retry = button;
         else if (i == 1) app->error_compat = button;
         CONNECT(button, "clicked", on_error_action, app);
     }
 
-    api.gtk_window_set_decorated(app->menu, 0);
-    api.gtk_window_set_accept_focus(app->menu, 0);
-    api.gtk_window_set_transient_for(app->menu, app->window);
-    api.gtk_window_set_keep_above(app->menu, 1);
-    api.gtk_container_set_border_width(app->menu, 3);
-    api.gtk_container_add(app->menu, box);
-
-    const char *labels[] = {"书架", "目录", "更多", "退出阅读"};
-    for (size_t i = 0; i < sizeof(labels) / sizeof(labels[0]); ++i) {
-        Widget *button = api.gtk_button_new_with_label(labels[i]);
-        if (!button) return false;
-        api.gtk_widget_set_size_request(button, -1, MENU_HEIGHT - 6);
-        api.gtk_box_pack_start(box, button, 1, 1, 0);
-        if (i < 3) app->actions[i] = button;
-        CONNECT(button, "clicked", on_menu_action, app);
-    }
-
-    api.gtk_widget_add_events(app->view, GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK);
-    CONNECT(app->view, "button-press-event", on_view_press, app);
-    CONNECT(app->view, "button-release-event", on_view_release, app);
     CONNECT(app->view, "navigation-policy-decision-requested", on_navigation, app);
     CONNECT(app->view, "new-window-policy-decision-requested", on_new_window, app);
     CONNECT(app->view, "create-web-view", on_create_window, app);
@@ -1305,8 +1605,6 @@ static bool build_window(App *app)
     CONNECT(app->window, "focus-out-event", on_focus_out, app);
     CONNECT(app->window, "key-press-event", on_key_press, app);
     CONNECT(app->window, "key-release-event", on_key_release, app);
-    CONNECT(app->menu, "key-press-event", on_key_press, app);
-    CONNECT(app->menu, "key-release-event", on_key_release, app);
     return true;
 }
 
@@ -1326,6 +1624,8 @@ static bool parse_options(int argc, char **argv, Options *options)
             options->ready_file = argv[i + 1];
         } else if (!strcmp(argv[i], "--awake-file") && !options->awake_file) {
             options->awake_file = argv[i + 1];
+        } else if (!strcmp(argv[i], "--pagepress-preference-file") && !options->preference_file) {
+            options->preference_file = argv[i + 1];
         } else if (!strcmp(argv[i], "--input")) {
             if (!strcmp(argv[i + 1], "adapter")) options->mapped_input = true;
             else if (!strcmp(argv[i + 1], "system")) options->mapped_input = false;
@@ -1337,7 +1637,8 @@ static bool parse_options(int argc, char **argv, Options *options)
     return argc % 2 == 0 && options->app_dir && options->app_dir[0] == '/' &&
            options->cookie_file && options->cookie_file[0] == '/' &&
            options->ready_file && options->ready_file[0] == '/' &&
-           (!options->awake_file || options->awake_file[0] == '/');
+           (!options->awake_file || options->awake_file[0] == '/') &&
+           (!options->preference_file || options->preference_file[0] == '/');
 }
 
 int main(int argc, char **argv)
@@ -1346,7 +1647,8 @@ int main(int argc, char **argv)
     if (!parse_options(argc, argv, &app.options)) {
         fprintf(stderr, "usage: weread-host --probe\n"
                 "       weread-host --run --app-dir DIR --cookie-file FILE "
-                "--ready-file FILE [--awake-file FILE] [--input system|adapter]\n");
+                "--ready-file FILE [--awake-file FILE] [--pagepress-preference-file FILE] "
+                "[--input system|adapter]\n");
         return 2;
     }
     umask(0077);
@@ -1387,18 +1689,30 @@ int main(int argc, char **argv)
     if (!install_cookie_jar(session, app.options.cookie_file)) return 1;
     app.diagnostics_marker = app_path(app.options.app_dir, "/diagnostics.enable");
     app.diagnostics_log = app_path(app.options.app_dir, "/diagnostics.log");
+    if (app.options.preference_file) {
+        app.preference_request = app_path(app.options.preference_file, ".request");
+        if (!app.preference_request) return 1;
+    }
     app.adapter_source = read_adapter(app.options.app_dir);
     if (!app.adapter_source) {
         fprintf(stderr, "weread-host: reader adapter unavailable\n");
         return 1;
     }
     if (!build_window(&app)) return 1;
-    if (app.options.mapped_input) app.fsr = fsr_input_new(on_fsr_turn, &app);
+    log_event(&app, "menu native-strip height=64");
+    log_event(&app, "input wm-whisper-touch=disabled");
+    if (app.options.mapped_input) {
+        app.fsr = fsr_input_new(on_fsr_turn, &app);
+        if (app.fsr) fsr_input_set_logger(app.fsr, on_fsr_log);
+        else log_event(&app, "input evdev initialization unavailable");
+    }
 
     app.running = true;
     api.g_timeout_add(150, poll_signals, &app);
     api.g_timeout_add(500, poll_reader, &app);
-    api.gtk_widget_show_all(app.view);
+    api.gtk_widget_show_all(app.menu);
+    api.gtk_notebook_set_current_page(app.menu, 0);
+    api.gtk_widget_show_all(app.reader_area);
     api.gtk_widget_show(app.content_box);
     api.gtk_widget_show(app.window);
     api.gtk_window_present(app.window);
@@ -1406,9 +1720,9 @@ int main(int argc, char **argv)
     api.gtk_main();
 
     app.running = false;
+    set_whisper_touch(&app, false);
     fsr_input_free(app.fsr);
     app.fsr = NULL;
-    api.gtk_widget_destroy(app.menu);
     api.gtk_widget_destroy(app.window);
     api.soup_session_abort(session);
     cleanup_stock_revocation();
@@ -1416,6 +1730,7 @@ int main(int argc, char **argv)
     free(app.adapter_source);
     free(app.diagnostics_marker);
     free(app.diagnostics_log);
+    free(app.preference_request);
     if (app.compat_requested) return EXIT_COMPAT_WINDOW;
     return app.failed ? 1 : 0;
 }
