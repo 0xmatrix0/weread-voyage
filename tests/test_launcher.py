@@ -149,6 +149,12 @@ elif name == "weread-host":
     cookie.touch()
     Path(args[args.index("--ready-file") + 1]).touch()
     while True:
+        if (root / "gtk-compatible.request").exists():
+            event("gtk compatibility requested")
+            sys.exit(75)
+        if (root / "gtk-exit.request").exists():
+            event("gtk normal exit")
+            sys.exit(0)
         time.sleep(.05)
 '''
 
@@ -284,6 +290,39 @@ class LauncherTests(unittest.TestCase):
         self.assertIn("gtk terminated", self.events())
         self.assertIn("input restore", self.events())
         self.assertEqual((self.root / "gui").read_text(), "running")
+
+    def test_gtk_explicit_compatibility_keeps_no_framework_session(self):
+        self.run_script("launch.sh", "no-framework")
+        self.ready()
+        self.assertEqual((self.root / "gui").read_text(), "stopped")
+        (self.root / "gtk-compatible.request").touch()
+        self.wait_for(lambda: self.events().count("input enable") == 2)
+        self.assertEqual((self.session / "backend").read_text().strip(), "mesquite")
+        self.assertEqual(self.events().count("gtk run system"), 1)
+        self.assertEqual(self.events().count("mesquite start"), 1)
+        self.assertNotIn("gui start", self.events())
+        self.assertNotIn("home", self.events())
+        self.run_script("exit.sh")
+        self.completed()
+        self.assertEqual(self.events().count("gui start"), 1)
+
+    def test_gtk_explicit_compatibility_failure_restores_gui(self):
+        self.env["MOCK_MESQUITE"] = "fail"
+        self.run_script("launch.sh", "no-framework")
+        self.ready()
+        (self.root / "gtk-compatible.request").touch()
+        self.completed()
+        self.assertEqual(self.events().count("mesquite start rejected"), 1)
+        self.assertEqual(self.events().count("gtk run system"), 1)
+        self.assertEqual((self.root / "gui").read_text(), "running")
+
+    def test_gtk_normal_child_exit_does_not_fallback(self):
+        self.run_script("launch.sh", "normal")
+        self.ready()
+        (self.root / "gtk-exit.request").touch()
+        self.completed()
+        self.assertIn("gtk normal exit", self.events())
+        self.assertNotIn("mesquite start", self.events())
 
     def test_no_framework_launch_failure_restores_gui(self):
         self.env["MOCK_GTK"] = "no"

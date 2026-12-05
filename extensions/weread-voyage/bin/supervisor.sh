@@ -104,7 +104,9 @@ start_gtk() {
 }
 
 start_mesquite() {
+    [ ! -f "$STATE_DIR/exit_requested" ] || return 1
     register_app || { log "app registration failed"; return 1; }
+    [ ! -f "$STATE_DIR/exit_requested" ] || return 1
     write_state backend mesquite || return 1
     run_bounded 8 lipc-set-prop "$MGR" start "app://$APP_ID" >/dev/null 2>&1 || return 1
     remaining=$START_TIMEOUT
@@ -182,23 +184,48 @@ memory_snapshot ready
 
 : > "$STATE_DIR/started"
 
-while record_alive "$STATE_DIR/reader"; do
-    [ ! -f "$STATE_DIR/exit_requested" ] || finish 0
-    if [ -f "$STATE_DIR/pagepress.awake" ] && ! record_alive "$STATE_DIR/power_watcher"; then
-        # An abrupt loss of the event observer cannot leave the independent
-        # pressure-key adapter enabled on a stale awake marker.
-        rm -f "$STATE_DIR/pagepress.awake"
-        signal_record "$STATE_DIR/power_listener" TERM
-        if [ "$(read_record "$STATE_DIR/backend")" = gtk ]; then
-            signal_record "$STATE_DIR/reader" USR2
+monitor_reader() {
+    while record_alive "$STATE_DIR/reader"; do
+        [ ! -f "$STATE_DIR/exit_requested" ] || finish 0
+        if [ -f "$STATE_DIR/pagepress.awake" ] && ! record_alive "$STATE_DIR/power_watcher"; then
+            # An abrupt loss of the event observer cannot leave the independent
+            # pressure-key adapter enabled on a stale awake marker.
+            rm -f "$STATE_DIR/pagepress.awake"
+            signal_record "$STATE_DIR/power_listener" TERM
+            if [ "$(read_record "$STATE_DIR/backend")" = gtk ]; then
+                signal_record "$STATE_DIR/reader" USR2
+            fi
         fi
+        if [ -f "$STATE_DIR/focus_requested" ]; then
+            rm -f "$STATE_DIR/focus_requested"
+            focus_reader || :
+            log "focus requested"
+        fi
+        sleep "$POLL_SECONDS"
+    done
+}
+
+monitor_reader
+if [ "$(read_record "$STATE_DIR/backend")" = gtk ]; then
+    # The native binary is our direct child. Status 75 is reserved for the
+    # user's explicit compatibility-window choice in its load-error panel.
+    # Manual Exit and ordinary native exits take the existing cleanup path.
+    wait "$host_pid"
+    host_status=$?
+    log "gtk exit status=$host_status"
+    if [ "$host_status" -eq 75 ] && [ ! -f "$STATE_DIR/exit_requested" ]; then
+        log "compatibility window requested"
+        rm -f "$STATE_DIR/reader" "$STATE_DIR/backend" "$STATE_DIR/host.ready"
+        if ! start_mesquite; then
+            [ ! -f "$STATE_DIR/exit_requested" ] || finish 0
+            notice "WeRead: compatibility window failed"
+            finish 1
+        fi
+        log "backend mesquite"
+        enable_pagepress
+        memory_snapshot compatibility_ready
+        monitor_reader
     fi
-    if [ -f "$STATE_DIR/focus_requested" ]; then
-        rm -f "$STATE_DIR/focus_requested"
-        focus_reader || :
-        log "focus requested"
-    fi
-    sleep "$POLL_SECONDS"
-done
+fi
 log "reader exited"
 finish 0
