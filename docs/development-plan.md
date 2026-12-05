@@ -17,7 +17,7 @@
 
 ## 实现方案
 
-**窗口与会话。** 用 KUAL 的菜单和启动脚本管理单个 Mesquite 网页应用。两个入口使用同一个应用标识和持久化 Cookie 配置，以 Kindle 浏览器标识访问 `https://ink.weread.qq.com`，跟随网站跳转。重复启动聚焦已有实例。扫码、续期和过期后的自动刷新交给官方页面；唤醒时复用现有窗口。脚本、图片等资源遵循站点和 WebKit 的缓存策略。首版不额外打开窗口预翻书页。
+**窗口与会话。** KUAL 监督一个阅读实例。首选轻量 ARM 宿主，使用 Voyage 固件的 GTK2、WebKitGTK 1.0 与 libsoup，以便在本地菜单中调用网页原有控件。系统库或显示不可用时走 Mesquite 内容窗口，保留官方工具栏。两个启动入口在相同后端下共用持久化 Cookie；切换 GTK 与 Mesquite 可能需要重新扫码。两条路径均以 Kindle 浏览器标识访问 `https://ink.weread.qq.com`，跟随网站跳转。重复启动聚焦已有实例。扫码、续期和过期后的自动刷新交给官方页面；唤醒时复用现有窗口。脚本、图片等资源遵循站点和 WebKit 的缓存策略。首版不额外打开窗口预翻书页。
 
 **顶部菜单与网页底栏。** 外壳负责窗口级菜单和退出，页面适配只操作微信读书阅读页的工具栏。识别阅读状态并接好「书架」「目录」和恢复底栏的入口后，才折叠底栏，同时移除它占用的布局空间。登录、书架、选字和弹窗保留网页交互。网页刷新或换书后重新识别控件，避免重复绑定。若固件无法操作远程内容窗口，或网站更新导致控件识别失败，保留官方底栏，顶部菜单保留可用操作和退出。此时要记录为该固件的适配缺口。参考 [WebLaunch 窗口实现](https://github.com/PaulFreund/WebLaunch/blob/master/bin/index.html) 和 [Mesquite 内容窗口接口](https://kindlemodding.org/wafs-and-mesquite/the-kindle-object/kindle-chrome.html)。
 
