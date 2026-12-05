@@ -117,9 +117,13 @@ class PagePressTests(unittest.TestCase):
     def test_unreadable_property_causes_no_writes(self):
         self.add_device()
         (self.lipc / PROPERTIES[1]).unlink()
-        self.run_script("enable")
+        result = self.run_script("enable")
         self.assertEqual(self.written(), [])
         self.assertFalse((self.state / "pagepress-fsr").exists())
+        self.assertIn(f"{PROPERTIES[0]} initial=0 source=lipc", result.stderr)
+        self.assertIn(f"{PROPERTIES[1]} initial=unavailable source=lipc", result.stderr)
+        self.assertIn(f"{PROPERTIES[2]} initial=0 source=lipc", result.stderr)
+        self.assertIn("FSR enable skipped", result.stderr)
 
     def test_invalid_property_value_causes_no_writes(self):
         self.add_device()
@@ -130,9 +134,24 @@ class PagePressTests(unittest.TestCase):
     def test_all_enabled_properties_preserved(self):
         self.add_device()
         self.set_properties((1, 1, 1))
-        self.run_script("enable")
+        result = self.run_script("enable")
+        self.assertIn("FSR already enabled", result.stderr)
         self.run_script("restore")
         self.assertEqual(self.written(), [])
+
+    def test_diagnostics_report_verified_origin_and_readback(self):
+        self.add_device()
+        enabled = self.run_script("enable")
+        self.assertIn("detected FSR device /dev/input/event7", enabled.stderr)
+        for name, original in zip(PROPERTIES, (0, 1, 0)):
+            self.assertIn(f"{name} initial={original} source=lipc", enabled.stderr)
+            if not original:
+                self.assertIn(f"{name} set_status=0 enable readback=1 source=lipc", enabled.stderr)
+        self.assertIn("FSR enable completed", enabled.stderr)
+
+        restored = self.run_script("restore")
+        for name in (PROPERTIES[0], PROPERTIES[2]):
+            self.assertIn(f"{name} restore readback=0 source=lipc", restored.stderr)
 
     def test_partial_enable_failure_rolls_back(self):
         self.add_device()

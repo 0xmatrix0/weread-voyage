@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "fsr_input.h"
+#include "fsr_input_retry.h"
 #include "fsr_key_state.h"
 
 #include <dirent.h>
@@ -48,14 +49,33 @@ static struct { GLIB_API(DECLARE) } glib;
 
 struct FsrInput {
     int fd;
-    int attempted;
+    FsrInputRetry retry;
     int grabbed;
     guint watch;
     unsigned blocked_system_keys;
+    unsigned seen_raw_keys;
+    unsigned seen_raw_presses;
     FsrInputTurn turn;
+    FsrInputLogger logger;
     void *context;
     FsrKeyState keys;
 };
+
+static void diagnose(FsrInput *input, const char *message)
+{
+    if (input->logger)
+        input->logger(input->context, message);
+}
+
+static void diagnose_errno(FsrInput *input, const char *operation, int error)
+{
+    char message[128];
+
+    if (input->logger) {
+        snprintf(message, sizeof(message), "input evdev %s failed errno=%d", operation, error);
+        diagnose(input, message);
+    }
+}
 
 static gboolean load_glib(void)
 {
@@ -98,7 +118,7 @@ static gboolean has_fsr_name(const char *event_name)
     return matches;
 }
 
-static gboolean verify_fsr_device(int fd)
+static gboolean verify_fsr_device(FsrInput *input, int fd)
 {
     struct stat statbuf;
     char name[64] = {0};
@@ -106,33 +126,58 @@ static gboolean verify_fsr_device(int fd)
     unsigned long keys[BITMAP_WORDS(KEY_MAX)] = {0};
     unsigned code;
 
-    if (fstat(fd, &statbuf) < 0 || !S_ISCHR(statbuf.st_mode))
+    if (fstat(fd, &statbuf) < 0) {
+        diagnose_errno(input, "fstat", errno);
         return FALSE;
-    if (ioctl(fd, EVIOCGNAME(sizeof(name) - 1), name) < 0 ||
-        strcmp(name, FSR_NAME) != 0)
+    }
+    if (!S_ISCHR(statbuf.st_mode)) {
+        diagnose(input, "input evdev rejected non-character device");
         return FALSE;
-    if (ioctl(fd, EVIOCGBIT(0, sizeof(events)), events) < 0 ||
-        !test_bit(events, EV_KEY))
+    }
+    if (ioctl(fd, EVIOCGNAME(sizeof(name) - 1), name) < 0) {
+        diagnose_errno(input, "EVIOCGNAME", errno);
         return FALSE;
+    }
+    if (strcmp(name, FSR_NAME) != 0) {
+        diagnose(input, "input evdev rejected driver-name mismatch");
+        return FALSE;
+    }
+    if (ioctl(fd, EVIOCGBIT(0, sizeof(events)), events) < 0) {
+        diagnose_errno(input, "EVIOCGBIT events", errno);
+        return FALSE;
+    }
+    if (!test_bit(events, EV_KEY)) {
+        diagnose(input, "input evdev rejected missing key event capability");
+        return FALSE;
+    }
 
     /* Never grab an input device that also supplies unrelated keys or
      * non-key input. EV_MSC and EV_REP may accompany key records. */
     for (code = 0; code <= EV_MAX; ++code) {
         if (test_bit(events, code) && code != EV_KEY && code != EV_SYN &&
-            code != EV_MSC && code != EV_REP)
+            code != EV_MSC && code != EV_REP) {
+            diagnose(input, "input evdev rejected non-key capability");
             return FALSE;
+        }
     }
-    if (ioctl(fd, EVIOCGBIT(EV_KEY, sizeof(keys)), keys) < 0 ||
-        !test_bit(keys, FSR_KEY_PREVIOUS) || !test_bit(keys, FSR_KEY_NEXT))
+    if (ioctl(fd, EVIOCGBIT(EV_KEY, sizeof(keys)), keys) < 0) {
+        diagnose_errno(input, "EVIOCGBIT keys", errno);
         return FALSE;
+    }
+    if (!test_bit(keys, FSR_KEY_PREVIOUS) || !test_bit(keys, FSR_KEY_NEXT)) {
+        diagnose(input, "input evdev rejected missing previous/next key capabilities");
+        return FALSE;
+    }
     for (code = 0; code <= KEY_MAX; ++code) {
-        if (test_bit(keys, code) && code != FSR_KEY_PREVIOUS && code != FSR_KEY_NEXT)
+        if (test_bit(keys, code) && code != FSR_KEY_PREVIOUS && code != FSR_KEY_NEXT) {
+            diagnose(input, "input evdev rejected unrelated key capability");
             return FALSE;
+        }
     }
     return TRUE;
 }
 
-static int find_fsr_device(void)
+static int find_fsr_device(FsrInput *input)
 {
     DIR *directory = opendir("/sys/class/input");
     struct dirent *entry;
@@ -140,8 +185,10 @@ static int find_fsr_device(void)
     int result = -1;
     int candidates = 0;
 
-    if (!directory)
+    if (!directory) {
+        diagnose_errno(input, "input device discovery", errno);
         return -1;
+    }
     while ((entry = readdir(directory)) != NULL) {
         int fd;
         if (!is_event_name(entry->d_name) || !has_fsr_name(entry->d_name))
@@ -151,19 +198,31 @@ static int find_fsr_device(void)
             if (result >= 0)
                 close(result);
             result = -1;
+            diagnose(input, "input evdev rejected ambiguous FSR devices");
             break;
         }
         snprintf(path, sizeof(path), "/dev/input/%s", entry->d_name);
         fd = open(path, O_RDONLY | O_NONBLOCK);
-        if (fd < 0)
+        if (fd < 0) {
+            diagnose_errno(input, "open FSR device", errno);
             continue;
-        if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0 || !verify_fsr_device(fd)) {
+        }
+        if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) {
+            diagnose_errno(input, "set close-on-exec", errno);
+            close(fd);
+            continue;
+        }
+        if (!verify_fsr_device(input, fd)) {
             close(fd);
             continue;
         }
         result = fd;
     }
     closedir(directory);
+    if (candidates == 0)
+        diagnose(input, "input evdev unavailable: fsr_keypad not discovered");
+    else if (result >= 0)
+        diagnose(input, "input evdev FSR device verified (104/109 only)");
     return result;
 }
 
@@ -171,8 +230,10 @@ static gboolean synchronize_keys(FsrInput *input, int fd)
 {
     unsigned long keys[BITMAP_WORDS(KEY_MAX)] = {0};
 
-    if (ioctl(fd, EVIOCGKEY(sizeof(keys)), keys) < 0)
+    if (ioctl(fd, EVIOCGKEY(sizeof(keys)), keys) < 0) {
+        diagnose_errno(input, "EVIOCGKEY", errno);
         return FALSE;
+    }
     fsr_keys_reset(&input->keys, test_bit(keys, FSR_KEY_PREVIOUS),
                    test_bit(keys, FSR_KEY_NEXT));
     return TRUE;
@@ -201,16 +262,25 @@ static void close_device(FsrInput *input)
 {
     if (input->fd >= 0) {
         if (input->grabbed) {
+            char message[128];
             /* A key still held at takeover back to X11 is part of the same
              * physical press; do not turn again on a resumed native press. */
             synchronize_keys(input, input->fd);
             input->blocked_system_keys |= fsr_keys_held_mask(&input->keys);
             ioctl(input->fd, EVIOCGRAB, 0);
             input->grabbed = FALSE;
+            if (input->logger) {
+                snprintf(message, sizeof(message),
+                         "input evdev ended seen_raw_keys=%u raw_presses=%u",
+                         input->seen_raw_keys, input->seen_raw_presses);
+                diagnose(input, message);
+            }
         }
         close(input->fd);
         input->fd = -1;
     }
+    input->seen_raw_keys = 0;
+    input->seen_raw_presses = 0;
     fsr_keys_reset(&input->keys, 0, 0);
 }
 
@@ -221,21 +291,42 @@ static gboolean event_ready(GIOChannel *channel, GIOCondition condition, gpointe
     ssize_t bytes;
 
     (void)channel;
-    if (condition & (G_IO_ERR | G_IO_HUP | G_IO_NVAL))
+    if (condition & (G_IO_ERR | G_IO_HUP | G_IO_NVAL)) {
+        diagnose(input, "input evdev lost device notification");
         goto lost_device;
+    }
     bytes = read(input->fd, &event, sizeof(event));
     if (bytes < 0 && (errno == EAGAIN || errno == EINTR))
         return TRUE;
-    if (bytes != (ssize_t)sizeof(event))
+    if (bytes != (ssize_t)sizeof(event)) {
+        if (bytes < 0)
+            diagnose_errno(input, "read", errno);
+        else
+            diagnose(input, "input evdev incomplete input record");
         goto lost_device;
+    }
 
     if (event.type == EV_SYN) {
-        if (event.code == SYN_DROPPED)
+        if (event.code == SYN_DROPPED) {
+            diagnose(input, "input evdev event stream dropped; resynchronizing");
             input->keys.desynchronized = 1;
+        }
         else if (event.code == SYN_REPORT && input->keys.desynchronized &&
                  !synchronize_keys(input, input->fd))
             goto lost_device;
     } else if (event.type == EV_KEY) {
+        if (event.code == FSR_KEY_PREVIOUS || event.code == FSR_KEY_NEXT) {
+            if (input->seen_raw_keys == 0 && input->logger) {
+                char message[96];
+                snprintf(message, sizeof(message),
+                         "input evdev seen_raw_keys=1 first_key=%u value=%d",
+                         event.code, event.value);
+                diagnose(input, message);
+            }
+            ++input->seen_raw_keys;
+            if (event.value == 1)
+                ++input->seen_raw_presses;
+        }
         int direction = fsr_keys_handle(&input->keys, event.code, event.value);
         if (direction && input->turn) {
             /* The callback may synchronously release the grab, so don't
@@ -265,6 +356,12 @@ FsrInput *fsr_input_new(FsrInputTurn turn, void *context)
     return input;
 }
 
+void fsr_input_set_logger(FsrInput *input, FsrInputLogger logger)
+{
+    if (input)
+        input->logger = logger;
+}
+
 int fsr_input_is_active(const FsrInput *input)
 {
     return input && input->fd >= 0 && input->watch != 0;
@@ -285,7 +382,7 @@ int fsr_input_set_active(FsrInput *input, int active)
     if (!input)
         return FALSE;
     if (!active) {
-        input->attempted = FALSE;
+        input->retry.attempted = FALSE;
         if (input->watch) {
             glib.g_source_remove(input->watch);
             input->watch = 0;
@@ -295,26 +392,32 @@ int fsr_input_set_active(FsrInput *input, int active)
     }
     if (fsr_input_is_active(input))
         return TRUE;
-    /* Polling the web page must not reopen input devices every few hundred
-     * milliseconds when the keypad or exclusive access is unavailable. Retry
-     * once the host has suspended and restored eligibility. */
-    if (input->attempted)
+    /* A transient failure to grab the FSR during an application switch should
+     * recover even if the reader stays focused. Limit attempts while eligible;
+     * losing eligibility resets the delay and releases all device resources. */
+    if (!fsr_retry_due(&input->retry, time(NULL)))
         return FALSE;
-    input->attempted = TRUE;
-    input->fd = find_fsr_device();
+    input->fd = find_fsr_device(input);
     if (input->fd < 0)
         return FALSE;
     if (ioctl(input->fd, EVIOCGRAB, 1) < 0) {
+        diagnose_errno(input, "EVIOCGRAB", errno);
         close_device(input);
         return FALSE;
     }
     input->grabbed = TRUE;
-    if (!discard_pending_events(input->fd) || !synchronize_keys(input, input->fd)) {
+    if (!discard_pending_events(input->fd)) {
+        diagnose(input, "input evdev could not drain initial events");
+        close_device(input);
+        return FALSE;
+    }
+    if (!synchronize_keys(input, input->fd)) {
         close_device(input);
         return FALSE;
     }
     channel = glib.g_io_channel_unix_new(input->fd);
     if (!channel) {
+        diagnose(input, "input evdev GLib channel unavailable");
         close_device(input);
         return FALSE;
     }
@@ -323,6 +426,7 @@ int fsr_input_set_active(FsrInput *input, int active)
                                        event_ready, input);
     glib.g_io_channel_unref(channel);
     if (!input->watch) {
+        diagnose(input, "input evdev GLib watch unavailable");
         close_device(input);
         return FALSE;
     }

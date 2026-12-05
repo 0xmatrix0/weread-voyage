@@ -39,9 +39,10 @@ discover() {
         [ -r "$event/device/name" ] || continue
         [ "$(cat "$event/device/name")" = fsr_keypad ] || continue
         keys="$event/device/capabilities/key"
-        [ -r "$keys" ] || continue
-        has_key "$keys" 104 || continue
-        has_key "$keys" 109 || continue
+        if [ ! -r "$keys" ] || ! has_key "$keys" 104 || ! has_key "$keys" 109; then
+            log "FSR device ${event##*/} lacks verified 104/109 capabilities"
+            continue
+        fi
         printf '/dev/input/%s\n' "${event##*/}"
         found=0
     done
@@ -77,12 +78,20 @@ restore() {
         fi
         if [ "$current" != "$original" ]; then
             lipc-set-prop "$service" "$property" "$original" >/dev/null 2>&1 || :
-            if [ "$(get_property "$property")" != "$original" ]; then
+            if ! readback=$(get_property "$property"); then
+                log "$property restore readback=unavailable source=lipc"
+                failed=1
+                continue
+            fi
+            log "$property restore readback=$readback source=lipc"
+            if [ "$readback" != "$original" ]; then
                 log "could not restore $property"
                 failed=1
                 continue
             fi
             log "restored $property=$original"
+        else
+            log "$property restore readback=$current source=lipc already restored"
         fi
         if ! rm -f "$record"; then
             log "could not clear recovery record for $property"
@@ -107,16 +116,26 @@ enable() {
     # Verify we can read each setting before changing anything. A missing
     # property or service must not leave partially enabled hardware behind.
     to_enable=''
+    unreadable=0
     for property in $properties; do
         if ! original=$(get_property "$property"); then
-            log "cannot read $property; leaving input settings intact"
-            return 0
+            log "$property initial=unavailable source=lipc"
+            unreadable=1
+            continue
         fi
+        log "$property initial=$original source=lipc"
         if [ "$original" = 0 ]; then
             to_enable="$to_enable $property"
         fi
     done
-    [ -n "$to_enable" ] || return 0
+    if [ "$unreadable" = 1 ]; then
+        log 'FSR enable skipped: original values cannot all be confirmed'
+        return 0
+    fi
+    if [ -z "$to_enable" ]; then
+        log 'FSR already enabled (all three properties read back as 1)'
+        return 0
+    fi
 
     if ! mkdir -p "$journal"; then
         log 'cannot create FSR recovery directory'
@@ -133,14 +152,18 @@ enable() {
         fi
     done
     for property in $to_enable; do
-        lipc-set-prop "$service" "$property" 1 >/dev/null 2>&1 || :
-        if [ "$(get_property "$property")" != 1 ]; then
+        set_status=0
+        lipc-set-prop "$service" "$property" 1 >/dev/null 2>&1 || set_status=$?
+        readback=$(get_property "$property") || readback=unavailable
+        log "$property set_status=$set_status enable readback=$readback source=lipc"
+        if [ "$readback" != 1 ]; then
             log "could not enable $property; rolling back temporary settings"
             restore
             return 1
         fi
         log "enabled $property=1"
     done
+    log 'FSR enable completed'
     return 0
 }
 

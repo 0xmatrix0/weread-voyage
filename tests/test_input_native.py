@@ -18,6 +18,7 @@ class NativeInputTests(unittest.TestCase):
         # key behavior can be tested on macOS as well as Linux.
         source = r'''
             #include <assert.h>
+            #include "fsr_input_retry.h"
             #include "fsr_key_state.h"
 
             int main(void)
@@ -75,6 +76,19 @@ class NativeInputTests(unittest.TestCase):
                 assert(fsr_keys_block_system(&blocked, -1, 1, 1));
                 assert(fsr_keys_block_system(&blocked, -1, 0, 1));
                 assert(!fsr_keys_block_system(&blocked, -1, 1, 0));
+
+                /* Retry a transient grab failure in the same eligible view,
+                 * but avoid repeated discovery on each web polling callback. */
+                FsrInputRetry retry = {0, 0};
+                assert(fsr_retry_due(&retry, 100));
+                assert(!fsr_retry_due(&retry, 100));
+                assert(!fsr_retry_due(&retry, 104));
+                assert(fsr_retry_due(&retry, 105));
+                assert(!fsr_retry_due(&retry, 106));
+                assert(fsr_retry_due(&retry, 80)); /* adjusted wall clock */
+                retry.attempted = 0; /* loss of focus, wake, or menu */
+                assert(fsr_retry_due(&retry, 80));
+                assert(!fsr_retry_due(&retry, (time_t)-1));
                 return 0;
             }
         '''

@@ -5,8 +5,11 @@ typedef struct FsrInput FsrInput;
 
 /* Direction is -1 for previous and +1 for next. Called on the GLib main loop. */
 typedef void (*FsrInputTurn)(void *context, int direction);
+typedef void (*FsrInputLogger)(void *context, const char *message);
 
 FsrInput *fsr_input_new(FsrInputTurn turn, void *context);
+/* Optional local diagnostics, with a fixed message lifetime per call. */
+void fsr_input_set_logger(FsrInput *input, FsrInputLogger logger);
 
 /* The host supplies current reading, focus, menu and power eligibility.
  * Returns whether the dedicated keypad is actually grabbed. */
