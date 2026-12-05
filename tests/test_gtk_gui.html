@@ -5,41 +5,191 @@
     <title>页航 synthetic reader</title>
     <style>
         html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; }
-        body { font: 24px sans-serif; background: white; }
-        #reader-content { position: absolute; top: 0; left: 0; right: 0; }
-        #reader-content p { margin: 20px; }
+        body { font: 24px sans-serif; background: #dce9f2; }
+        #entry, #book { position: absolute; top: 0; right: 0; bottom: 0; left: 0; }
+        #entry { text-align: center; }
+        #entry p { position: absolute; top: 25%; width: 100%; margin: 0; }
+        #entry-action { position: absolute; top: 45%; left: 30%; width: 40%; height: 10%; }
+        #reader-content { position: absolute; top: 0; left: 0; right: 0; background: #dce9f2; }
+        #text-page { position: absolute; top: 18px; left: 30px; width: 52%; }
+        #text-page p { margin: 0; height: 32px; line-height: 32px; overflow: hidden; white-space: nowrap; }
+        #canvas-page { position: absolute; top: 18px; right: 30px; }
+        #end-probe { position: absolute; right: 5px; bottom: 5px; width: 16px; height: 16px; background: #000; }
+        #fixture-selection {
+            position: absolute; top: 50%; left: 24px; width: 36%; height: 40px;
+            line-height: 40px; background: #ffffff; z-index: 2;
+        }
         #tools {
             position: absolute; left: 0; right: 0; bottom: 0;
             height: 60px; background: #dddddd; white-space: nowrap;
         }
         #tools > div { display: inline-block; width: 20%; text-align: center; line-height: 60px; }
         #fixture-dialog {
-            position: absolute; top: 100px; left: 100px; right: 100px; bottom: 100px;
+            position: absolute; top: 4%; left: 10%; right: 10%; bottom: 15%;
             background: #eeeeee; z-index: 10; padding: 20px;
         }
     </style>
 </head>
 <body>
-    <div id="reader-content" style="bottom: 60px"><p>合成测试书页内容</p></div>
-    <div id="tools"><div><span>书架</span></div><div><span>目录</span></div><div><span>字体</span></div><div><span>上一页</span></div><div><span>下一页</span></div></div>
+    <div id="entry">
+        <p id="entry-status">合成登录页</p>
+        <button id="entry-action">登录</button>
+    </div>
+    <div id="book" style="display: none">
+        <div id="reader-content" style="bottom: 60px">
+            <div id="text-page"></div>
+            <canvas id="canvas-page"></canvas>
+            <div id="end-probe"></div>
+            <div id="fixture-selection">合成选字测试</div>
+        </div>
+        <div id="tools"><div><span>书架</span></div><div><span>目录</span></div><div><span>字体</span></div><div><span>上一页</span></div><div><span>下一页</span></div></div>
+    </div>
     <script>
         (function () {
             var sequence = 0;
             var toolbar = document.getElementById('tools');
+            var reader = document.getElementById('reader-content');
+            var textPage = document.getElementById('text-page');
+            var canvas = document.getElementById('canvas-page');
+            var selectProbe = document.getElementById('fixture-selection');
+            var entry = document.getElementById('entry');
+            var state = 'login';
+            var mixed = /*__MIXED__*/ false;
+            var mixedDrawing = null;
+            var previousLayout = null;
+            var previousToolbar = null;
+            var press = null;
+            var release = null;
+
             function record(name) {
                 var request = new XMLHttpRequest();
                 request.open('GET', '/event?name=' + encodeURIComponent(name) +
                     '&sequence=' + (++sequence), true);
                 request.send(null);
             }
-            function size() { record('viewport-' + innerWidth + 'x' + innerHeight); }
-            function absorb(event) {
-                if (!toolbar.contains(event.target)) {
-                    // A real reader commonly owns every touch of its page.
-                    record('page-' + event.type);
-                    event.preventDefault();
-                    event.stopPropagation();
+            function viewport() { return innerWidth + 'x' + innerHeight; }
+            function rect(node) {
+                var value = node.getBoundingClientRect();
+                return [Math.round(value.left), Math.round(value.top),
+                    Math.round(value.right - value.left), Math.round(value.bottom - value.top)];
+            }
+            function style(node) {
+                return [node.getAttribute('style') || '', getComputedStyle(node, null).display,
+                    getComputedStyle(node, null).visibility];
+            }
+            function drawing(node) {
+                var pixel = node.getContext('2d').getImageData(1, 1, 1, 1).data;
+                return {rect: rect(node), size: [node.width, node.height],
+                    pixel: [pixel[0], pixel[1], pixel[2], pixel[3]], style: style(node)};
+            }
+            function layout() {
+                var slots = [];
+                for (var i = 0; i < toolbar.children.length; i++) slots.push(rect(toolbar.children[i]));
+                return JSON.stringify({
+                    viewport: [innerWidth, innerHeight],
+                    reader: rect(reader), readerStyle: style(reader),
+                    book: rect(document.getElementById('book')),
+                    text: [rect(textPage), textPage.children.length,
+                        rect(textPage.firstChild), rect(textPage.lastChild), style(textPage)],
+                    canvas: drawing(canvas), end: rect(document.getElementById('end-probe')),
+                    toolbar: rect(toolbar), slots: slots,
+                    mixed: mixedDrawing ? drawing(mixedDrawing) : null,
+                    htmlStyle: style(document.documentElement), bodyStyle: style(document.body)
+                });
+            }
+            function observe() {
+                if (state !== 'book') return;
+                var current = layout();
+                if (previousLayout === null) record('initial-layout:' + current);
+                if (current !== previousLayout) record('layout:' + current);
+                previousLayout = current;
+                var visible = [];
+                for (var i = 0; i < toolbar.children.length; i++) {
+                    visible.push(getComputedStyle(toolbar.children[i], null).visibility === 'hidden'
+                        ? 'h' : 'v');
                 }
+                var value = visible.join('');
+                if (value !== previousToolbar) record('toolbar:' + value);
+                previousToolbar = value;
+            }
+
+            function openBook() {
+                entry.style.display = 'none';
+                document.getElementById('book').style.display = 'block';
+                state = 'book';
+                // A paginated reader lays out its lines and image at the available size.
+                var lines = Math.max(1, Math.floor((reader.clientHeight - 42) / 32));
+                for (var i = 0; i < lines; i++) {
+                    var line = document.createElement('p');
+                    line.textContent = '合成分页正文第 ' + (i + 1) + ' 行，保持原网站排版';
+                    textPage.appendChild(line);
+                }
+                canvas.width = Math.floor(reader.clientWidth * 0.38);
+                canvas.height = Math.floor(reader.clientHeight * 0.70);
+                var context = canvas.getContext('2d');
+                context.fillStyle = '#507fa4';
+                context.fillRect(0, 0, canvas.width, canvas.height);
+                context.fillStyle = '#112233';
+                for (var y = 30; y < canvas.height - 30; y += 45)
+                    context.fillRect(18, y, canvas.width - 36, 12);
+                if (mixed) {
+                    mixedDrawing = document.createElement('canvas');
+                    mixedDrawing.width = mixedDrawing.height = 18;
+                    mixedDrawing.getContext('2d').fillRect(0, 0, 18, 18);
+                    toolbar.children[4].appendChild(mixedDrawing);
+                }
+                observe();
+                record('state-book');
+            }
+
+            document.getElementById('entry-action').onclick = function () {
+                if (state === 'login') {
+                    state = 'shelf';
+                    document.getElementById('entry-status').textContent = '合成书架';
+                    this.textContent = '开书';
+                    record('state-shelf');
+                } else if (state === 'shelf') openBook();
+            };
+            function absorb(event) {
+                if (state !== 'book' || toolbar.contains(event.target)) return;
+                // Simulate a reading application that consumes every page click.
+                record('page-' + event.type + '-' + event.clientX + 'x' + event.clientY);
+                if (event.type === 'mousedown') {
+                    press = {x: event.clientX, y: event.clientY,
+                        wall: Date.now(), timestamp: event.timeStamp};
+                    release = null;
+                } else if (event.type === 'mouseup' && press) {
+                    var distance = Math.max(Math.abs(event.clientX - press.x),
+                        Math.abs(event.clientY - press.y));
+                    var duration = Date.now() - press.wall;
+                    release = {short: distance < 18 && duration < 450,
+                        duration: duration, eventDuration: event.timeStamp - press.timestamp,
+                        distance: distance};
+                    record('gesture:' + JSON.stringify(release));
+                    press = null;
+                }
+                if (event.type === 'click') {
+                    var selection = window.getSelection();
+                    var modal = document.getElementById('fixture-dialog');
+                    if (modal && modal.contains(event.target)) {
+                        modal.parentNode.removeChild(modal);
+                        record('modal-dismissed');
+                    } else if (selectProbe.contains(event.target) && !selection.toString()) {
+                        var range = document.createRange();
+                        range.selectNodeContents(selectProbe);
+                        selection.removeAllRanges();
+                        selection.addRange(range);
+                        record('selection-set');
+                    } else if (selection.toString()) {
+                        selection.removeAllRanges();
+                        record('selection-cleared');
+                    } else if (release && release.short) {
+                        record('page-turn');
+                    }
+                    release = null;
+                }
+                event.preventDefault();
+                event.stopPropagation();
             }
             document.addEventListener('mousedown', absorb, true);
             document.addEventListener('mouseup', absorb, true);
@@ -59,11 +209,17 @@
                     });
                 })(toolbar.children[i], actions[i]);
             }
-            window.addEventListener('resize', size, false);
+            record('initial-viewport:' + viewport());
+            record('state-login');
+            var missingImage = new Image();
+            missingImage.onerror = function () { record('fixture-resource-404'); };
+            missingImage.src = '/fixture-missing-resource.png';
+            window.addEventListener('resize', function () { record('resize:' + viewport()); }, false);
             window.addEventListener('load', function () {
-                size();
+                record('ready-viewport:' + viewport());
                 record('ready');
             }, false);
+            setInterval(observe, 120);
         })();
     </script>
 </body>

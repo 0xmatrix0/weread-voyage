@@ -10,10 +10,13 @@ temporary test CA is added only to that container and removed on completion.
 """
 
 from contextlib import ExitStack
+from ctypes import CDLL, c_char_p, c_int, c_uint, c_ulong, c_void_p
 from ctypes.util import find_library
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
 import os
 from pathlib import Path
+import re
 import select
 import shutil
 import socket
@@ -96,7 +99,7 @@ def install_test_trust(directory, stack):
     return site_cert, site_key
 
 
-def serve_fixture(cert, key, events, stack):
+def serve_fixture(cert, key, events, fixture_state, stack):
     fixture = (ROOT / "tests/test_gtk_gui.html").read_bytes()
 
     class Handler(BaseHTTPRequestHandler):
@@ -106,10 +109,11 @@ def serve_fixture(cert, key, events, stack):
         def do_GET(self):
             parsed = urlsplit(self.path)
             if parsed.path == "/":
-                content = fixture
+                content = fixture.replace(b"/*__MIXED__*/ false", b"true") if fixture_state["mixed"] else fixture
                 content_type = "text/html; charset=utf-8"
             elif parsed.path == "/event":
-                events.append(parse_qs(parsed.query).get("name", [""])[0])
+                fields = parse_qs(parsed.query)
+                events.append((int(fields["sequence"][0]), fields["name"][0]))
                 content = b"ok"
                 content_type = "text/plain"
             else:
@@ -132,27 +136,66 @@ def serve_fixture(cert, key, events, stack):
     stack.callback(server.shutdown)
 
 
-def start_display(stack):
+def start_display(stack, width, height):
     reader, writer = os.pipe()
     try:
         xvfb = subprocess.Popen(
-            ["Xvfb", "-displayfd", str(writer), "-screen", "0", "1080x1440x24",
+            ["Xvfb", "-displayfd", str(writer), "-screen", "0", f"{width}x{height}x24",
              "-nolisten", "tcp"],
             pass_fds=(writer,), stdout=subprocess.DEVNULL,
         )
         stack.callback(stop_process, xvfb)
         os.close(writer)
         writer = None
-        if not select.select([reader], [], [], 10)[0]:
-            raise RuntimeError("Xvfb did not start")
-        number = os.read(reader, 64).decode().strip()
+        deadline = time.monotonic() + 10
+        output = b""
+        while b"\n" not in output:
+            if not select.select([reader], [], [], max(0, deadline - time.monotonic()))[0]:
+                raise RuntimeError("Xvfb did not start")
+            chunk = os.read(reader, 64)
+            if not chunk:
+                break
+            output += chunk
+        number = output.decode().strip()
         if not number.isdigit():
             raise RuntimeError("Xvfb did not supply a display number")
+        time.sleep(0.05)
+        if xvfb.poll() is not None:
+            raise RuntimeError(f"Xvfb exited after reporting display {number}")
         return ":" + number
     finally:
         os.close(reader)
         if writer is not None:
             os.close(writer)
+
+
+def screen_pixel(display, x, y):
+    """Sample the actual 24-bit Xvfb framebuffer, including native overlays."""
+    x11 = CDLL(find_library("X11"))
+    x11.XOpenDisplay.argtypes = [c_char_p]
+    x11.XOpenDisplay.restype = c_void_p
+    x11.XDefaultRootWindow.argtypes = [c_void_p]
+    x11.XDefaultRootWindow.restype = c_ulong
+    x11.XGetImage.argtypes = [c_void_p, c_ulong, c_int, c_int, c_uint, c_uint, c_ulong, c_int]
+    x11.XGetImage.restype = c_void_p
+    x11.XGetPixel.argtypes = [c_void_p, c_int, c_int]
+    x11.XGetPixel.restype = c_ulong
+    x11.XDestroyImage.argtypes = [c_void_p]
+    x11.XCloseDisplay.argtypes = [c_void_p]
+    connection = x11.XOpenDisplay(display.encode())
+    if not connection:
+        raise RuntimeError("Cannot open the X11 test display")
+    try:
+        image = x11.XGetImage(connection, x11.XDefaultRootWindow(connection), x, y,
+                             1, 1, c_ulong(-1).value, 2)
+        if not image:
+            raise RuntimeError("Cannot sample the X11 framebuffer")
+        try:
+            return x11.XGetPixel(image, 0, 0) & 0xFFFFFF
+        finally:
+            x11.XDestroyImage(image)
+    finally:
+        x11.XCloseDisplay(connection)
 
 
 @unittest.skipUnless(os.environ.get("WEREAD_GTK_GUI_TEST") == "1", "optional GTK GUI test")
@@ -163,8 +206,8 @@ class GtkGuiTest(unittest.TestCase):
         commands = ("cc", "Xvfb", "xdotool", "openssl", "update-ca-certificates")
         if any(shutil.which(name) is None for name in commands):
             self.skipTest("GTK GUI test dependencies are not installed")
-        if not find_library("gtk-x11-2.0") or not find_library("webkitgtk-1.0"):
-            self.skipTest("GTK2 and WebKitGTK1 shared libraries are needed")
+        if not all(find_library(name) for name in ("gtk-x11-2.0", "webkitgtk-1.0", "X11")):
+            self.skipTest("GTK2, WebKitGTK1 and X11 shared libraries are needed")
 
         with ExitStack() as stack:
             directory = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="weread-gtk-")))
@@ -176,150 +219,328 @@ class GtkGuiTest(unittest.TestCase):
             )
             env = {key: value for key, value in os.environ.items() if key.lower() not in
                    ("http_proxy", "https_proxy", "all_proxy", "no_proxy")}
-            env["DISPLAY"] = start_display(stack)
-            probe = subprocess.run([str(host), "--probe"], env=env, capture_output=True, timeout=15)
-            self.assertEqual(probe.returncode, 0, probe.stderr.decode())
-
             cert, key = install_test_trust(directory, stack)
             events = []
-            serve_fixture(cert, key, events, stack)
-            app = directory / "app"
-            (app / "waf").mkdir(parents=True)
-            shutil.copyfile(
-                ROOT / "extensions/weread-voyage/waf/reader-adapter.js",
-                app / "waf/reader-adapter.js",
+            fixture_state = {"mixed": False}
+            serve_fixture(cert, key, events, fixture_state, stack)
+
+            # The non-divisible height tests the integer 20% boundary. Its toolbar
+            # includes a canvas that the adapter must preserve with its real controls.
+            for width, height, mixed in ((1080, 1440, False), (800, 1003, True)):
+                with self.subTest(width=width, height=height, mixed=mixed), ExitStack() as case_stack:
+                    events.clear()
+                    fixture_state["mixed"] = mixed
+                    case_dir = directory / f"{width}x{height}"
+                    case_dir.mkdir()
+                    env["DISPLAY"] = start_display(case_stack, width, height)
+                    probe = subprocess.run([str(host), "--probe"], env=env, capture_output=True,
+                                           timeout=15)
+                    self.assertEqual(probe.returncode, 0, probe.stderr.decode())
+                    self.exercise_window(host, env, case_dir, events, case_stack, width, height, mixed)
+
+    def exercise_window(self, host, env, directory, events, stack, width, height, mixed):
+        app = directory / "app"
+        (app / "waf").mkdir(parents=True)
+        shutil.copyfile(
+            ROOT / "extensions/weread-voyage/waf/reader-adapter.js",
+            app / "waf/reader-adapter.js",
+        )
+        (app / "diagnostics.enable").touch()
+        ready = directory / "ready"
+        awake = directory / "awake"
+        awake.touch()
+        log_file = app / "diagnostics.log"
+        stderr_file = directory / "host.stderr"
+        stderr = stack.enter_context(stderr_file.open("wb"))
+        process = subprocess.Popen(
+            [str(host), "--run", "--app-dir", str(app), "--cookie-file",
+             str(directory / "cookies"), "--ready-file", str(ready),
+             "--awake-file", str(awake), "--input", "adapter"],
+            env=env, stdout=subprocess.DEVNULL, stderr=stderr,
+        )
+        stack.callback(stop_process, process)
+
+        def logs():
+            return log_file.read_text() if log_file.exists() else ""
+
+        def wait_for(test, message, timeout=12):
+            until = time.monotonic() + timeout
+            while time.monotonic() < until:
+                if test():
+                    return
+                if process.poll() is not None:
+                    break
+                time.sleep(0.05)
+            self.fail(
+                f"{message}\nHost status={process.poll()}\n{logs()}\n"
+                f"Fixture events={events}\n{stderr_file.read_text(errors='replace')}"
             )
-            (app / "diagnostics.enable").touch()
-            ready = directory / "ready"
-            awake = directory / "awake"
-            awake.touch()
-            log_file = app / "diagnostics.log"
-            stderr_file = directory / "host.stderr"
-            stderr = stack.enter_context(stderr_file.open("wb"))
-            process = subprocess.Popen(
-                [str(host), "--run", "--app-dir", str(app), "--cookie-file",
-                 str(directory / "cookies"), "--ready-file", str(ready),
-                 "--awake-file", str(awake), "--input", "adapter"],
-                env=env, stdout=subprocess.DEVNULL, stderr=stderr,
+
+        def xdotool(*args):
+            return command("xdotool", *args, env=env, capture_output=True, text=True).stdout
+
+        def window_id():
+            result = subprocess.run(
+                ["xdotool", "search", "--onlyvisible", "--name", TITLE], env=env,
+                capture_output=True, text=True, timeout=5,
             )
-            stack.callback(stop_process, process)
+            return result.stdout.strip().splitlines()[0] if result.returncode == 0 else ""
 
-            def logs():
-                return log_file.read_text() if log_file.exists() else ""
+        def names():
+            return [name for _, name in sorted(events)]
 
-            def wait_for(test, message, timeout=12):
-                until = time.monotonic() + timeout
-                while time.monotonic() < until:
-                    if test():
-                        return
-                    if process.poll() is not None:
-                        break
-                    time.sleep(0.05)
-                self.fail(
-                    f"{message}\nHost status={process.poll()}\n{logs()}\n"
-                    f"Fixture events={events}\n{stderr_file.read_text(errors='replace')}"
-                )
+        def records(prefix):
+            return [event[len(prefix):] for event in names() if event.startswith(prefix)]
 
-            def xdotool(*args):
-                return command("xdotool", *args, env=env, capture_output=True, text=True).stdout
+        wait_for(lambda: ready.exists() and "ready" in names(), "Login fixture did not load")
+        wait_for(lambda: bool(window_id()), "Native window did not appear")
+        window = window_id()
+        xdotool("windowfocus", "--sync", window)
+        geometry = dict(line.split("=", 1) for line in
+                        xdotool("getwindowgeometry", "--shell", window).splitlines())
+        self.assertEqual((int(geometry["WIDTH"]), int(geometry["HEIGHT"])), (width, height))
+        offset_x, offset_y = int(geometry["X"]), int(geometry["Y"])
+        wt_on = "_WT:true_WTPB:true_WTNB:true"
+        wt_off = "_WT:false_WTPB:false_WTNB:false"
+        boundary = height // 5
 
-            def window_id():
-                result = subprocess.run(
-                    ["xdotool", "search", "--onlyvisible", "--name", TITLE], env=env,
-                    capture_output=True, text=True, timeout=5,
-                )
-                return result.stdout.strip().splitlines()[0] if result.returncode == 0 else ""
+        def click(x, y):
+            xdotool("mousemove", str(offset_x + x), str(offset_y + y), "click", "1")
 
-            wait_for(lambda: ready.exists() and "ready" in events, "Fixture did not load")
-            wait_for(lambda: bool(window_id()), "Native window did not appear")
-            window = window_id()
-            xdotool("windowfocus", "--sync", window)
-            wait_for(lambda: "reader turn-ready=1" in logs(), "Reader controls were not recognized")
-            self.assertIn("reader discovery reason=", logs(), "Reader discovery diagnostics are missing")
-            wt_on = "_WT:true_WTPB:true_WTNB:true"
-            wt_off = "_WT:false_WTPB:false_WTNB:false"
-            wait_for(lambda: xdotool("getwindowname", window).strip().endswith(wt_on),
-                     "Window title did not enable the stock PagePress route")
-            geometry = dict(line.split("=", 1) for line in
-                            xdotool("getwindowgeometry", "--shell", window).splitlines())
-            width, height = int(geometry["WIDTH"]), int(geometry["HEIGHT"])
-            self.assertEqual((width, height), (1080, 1440))
+        def title_flags(suffix):
+            return xdotool("getwindowname", window).strip().endswith(suffix)
 
-            def click(x, y):
-                xdotool("mousemove", str(int(geometry["X"]) + x),
-                        str(int(geometry["Y"]) + y), "click", "1")
+        def wait_reader():
+            wait_for(lambda: title_flags(wt_on), "Stock PagePress route did not enable")
 
-            def open_menu():
-                previous = logs().count("menu opened")
-                click(width // 2, 32)
-                wait_for(lambda: logs().count("menu opened") == previous + 1,
-                         "Native menu handle was unreachable")
-                self.assertTrue(xdotool("getwindowname", window).strip().endswith(wt_off),
-                                "Expanded menu did not disable the stock PagePress route")
+        def open_menu(compact=False, x=None, y=None):
+            previous = logs().count("menu opened")
+            if x is None:
+                x = width - 66 if compact else width // 2
+            if y is None:
+                y = 28 if compact else boundary - 1
+            click(x, y)
+            wait_for(lambda: logs().count("menu opened") == previous + 1,
+                     f"Native menu was unreachable at {x},{y}")
+            self.assertTrue(title_flags(wt_off),
+                            "Expanded menu did not disable the stock PagePress route")
 
-            def page_events():
-                return [event for event in events if event.startswith("page-")]
+        def outside_close(x, y):
+            previous = logs().count("menu outside dismissed")
+            before = records("page-")
+            click(x, y)
+            wait_for(lambda: logs().count("menu outside dismissed") == previous + 1,
+                     "Outside click did not close menu")
+            time.sleep(0.25)
+            self.assertEqual(records("page-"), before, "Menu dismiss leaked into page")
 
-            click(width // 2, height // 2)
-            wait_for(lambda: "page-click" in events, "Reading page did not receive a normal click")
-            wait_for(lambda: any(event.startswith("viewport-") for event in events),
-                     "Reading page did not report its viewport")
-            time.sleep(0.2)
-            initial_page_events = page_events()
-            initial_viewports = {event for event in events if event.startswith("viewport-")}
+        def page_click(x, y):
+            before = logs().count("menu opened")
+            marker = f"click-{x}x{y}"
+            previous = records("page-").count(marker)
+            click(x, y)
+            wait_for(lambda: records("page-").count(marker) == previous + 1,
+                     f"Normal WebView click not received at {x},{y}")
+            self.assertEqual(logs().count("menu opened"), before, "Normal click opened native menu")
 
-            open_menu()
-            self.assertIn("menu controls bookshelf=1 contents=1 more=1", logs())
-            xdotool("key", "Page_Down")
-            click(width // 2, height // 2)
-            wait_for(lambda: "menu outside dismissed" in logs(), "Outside click did not close menu")
-            wait_for(lambda: xdotool("getwindowname", window).strip().endswith(wt_on),
-                     "Reader PagePress route did not resume after closing the menu")
-            time.sleep(0.3)
-            self.assertEqual(page_events(), initial_page_events, "Menu events leaked into the web page")
-            self.assertNotIn("control-next", events, "PagePress turned while the menu was expanded")
-            previous_clicks = events.count("page-click")
-            click(width // 2, height // 2)
-            wait_for(lambda: events.count("page-click") == previous_clicks + 1,
-                     "Reading page did not recover its normal click after dismiss")
-            time.sleep(0.2)
-            initial_page_events = page_events()
+        def toolbar_state():
+            values = records("toolbar:")
+            return values[-1] if values else ""
 
-            open_menu()
-            click(width * 3 // 10, 32)
-            wait_for(lambda: events.count("control-bookshelf") == 1, "Bookshelf action did not reach page")
-            self.assertIn("action bookshelf result=accepted", logs())
-            open_menu()
-            click(width // 2, 32)
-            wait_for(lambda: events.count("control-contents") == 1, "Contents action did not reach page")
-            self.assertIn("action contents result=accepted", logs())
+        def wait_toolbar(value):
+            wait_for(lambda: toolbar_state() == value, f"Toolbar visibility did not become {value}")
 
-            xdotool("key", "Page_Down")
-            wait_for(lambda: events.count("control-next") == 1, "Mapped PageDown did not turn once")
-            xdotool("key", "Page_Up")
-            wait_for(lambda: events.count("control-previous") == 1, "Mapped PageUp did not turn once")
-            self.assertIn("input x11-mapped direction=next", logs())
-            self.assertIn("input x11-mapped direction=previous", logs())
+        def page_turn(key, action):
+            marker = f"control-{action}"
+            previous = names().count(marker)
+            xdotool("key", key)
+            wait_for(lambda: names().count(marker) == previous + 1,
+                     f"Mapped {key} did not turn once")
+            time.sleep(0.15)
+            self.assertEqual(names().count(marker), previous + 1, f"Mapped {key} repeated")
 
+        def no_turn(key, action):
+            previous = names().count(f"control-{action}")
+            xdotool("key", key)
+            time.sleep(0.25)
+            self.assertEqual(names().count(f"control-{action}"), previous)
+
+        expected_viewport = f"{width}x{height}"
+        self.assertEqual(records("initial-viewport:"), [expected_viewport])
+        self.assertEqual(records("ready-viewport:"), [expected_viewport])
+        self.assertIn("state-login", names())
+        resize_count = len(records("resize:"))
+        self.assertTrue(all(item == expected_viewport for item in records("resize:")))
+
+        # The compact native overlay remains reachable in the login/unknown state.
+        open_menu(compact=True)
+        outside_close(width // 2, height // 2)
+        click(width // 2, height // 2)
+        wait_for(lambda: "state-shelf" in names(), "Login-to-shelf transition did not work")
+        click(width // 2, height // 2)
+        wait_for(lambda: "state-book" in names() and bool(records("initial-layout:")),
+                 "Shelf-to-reader transition did not work")
+        wait_reader()
+        self.assertIn("reader discovery reason=", logs())
+        wait_toolbar("vvvvv" if mixed else "hhhhh")
+        initial_layout = json.loads(records("initial-layout:")[0])
+        self.assertEqual(initial_layout["viewport"], [width, height])
+        self.assertEqual(initial_layout["book"], [0, 0, width, height])
+        self.assertEqual(initial_layout["reader"], [0, 0, width, height - 60])
+        self.assertIn("bottom: 60px", initial_layout["readerStyle"][0])
+        self.assertEqual(initial_layout["readerStyle"][1:], ["block", "visible"])
+        self.assertEqual(initial_layout["text"][1], (height - 60 - 42) // 32)
+        self.assertEqual(initial_layout["canvas"]["size"],
+                         [int(width * 0.38), int((height - 60) * 0.70)])
+        self.assertEqual(initial_layout["canvas"]["pixel"], [80, 127, 164, 255])
+        self.assertEqual(initial_layout["canvas"]["style"][2], "visible")
+        if mixed:
+            self.assertEqual(initial_layout["mixed"]["style"][2], "visible")
+
+        def assert_layout_and_pixels():
+            time.sleep(0.25)
+            self.assertEqual([json.loads(item) for item in records("layout:")], [initial_layout],
+                             "Adapter or menu changed the website's original page geometry")
+            self.assertEqual(len(records("resize:")), resize_count,
+                             "Login/shelf/reader/menu caused a WebView resize event")
+            self.assertEqual(screen_pixel(env["DISPLAY"], offset_x + width - 40,
+                                          offset_y + height // 10), 0x507FA4,
+                             "Invisible hot zone covered the visible canvas")
+            self.assertEqual(screen_pixel(env["DISPLAY"], offset_x + width - 12,
+                                          offset_y + height - 60 - 12), 0x000000,
+                             "Website's last visible page marker was covered")
+            self.assertEqual(window_id(), window)
+
+        assert_layout_and_pixels()
+
+        # The exact lower boundary of the invisible 20% area is an ordinary page tap.
+        turns = names().count("page-turn")
+        page_click(width // 2, boundary)
+        wait_for(lambda: names().count("page-turn") == turns + 1,
+                 "Normal below-boundary touch did not turn the website page")
+        before_page = records("page-")
+        open_menu(x=width // 2, y=boundary - 1)
+        self.assertEqual(records("page-"), before_page)
+        assert_layout_and_pixels()
+        no_turn("Page_Down", "next")
+        outside_close(width // 2, height // 2)
+        wait_reader()
+        assert_layout_and_pixels()
+        page_click(width // 2, height // 2)
+
+        # The hot zone covers the width; a press on the opposite edge still opens it.
+        open_menu(x=5, y=boundary - 1)
+        outside_close(width - 5, boundary + 1)
+        wait_reader()
+
+        # Long presses and drags in the hot zone belong to the website's interactions.
+        for displacement, hold, y in ((0, "0.55", boundary // 2),
+                                      (40, "0.15", boundary - 12)):
+            x = width // 3
+            before = logs().count("menu opened")
+            before_turns = names().count("page-turn")
+            before_clicks = len(records("page-click-"))
+            down = records("page-").count(f"mousedown-{x}x{y}")
+            up = records("page-").count(f"mouseup-{x}x{y + displacement}")
+            xdotool("mousemove", str(offset_x + x), str(offset_y + y), "mousedown", "1",
+                    "sleep", hold, "mousemove", str(offset_x + x), str(offset_y + y + displacement),
+                    "mouseup", "1")
+            wait_for(lambda: records("page-").count(f"mousedown-{x}x{y}") == down + 1 and
+                     records("page-").count(f"mouseup-{x}x{y + displacement}") == up + 1,
+                     "Hot-zone gesture did not reach WebView")
+            time.sleep(0.25)
+            self.assertEqual(logs().count("menu opened"), before, "Long press or drag opened menu")
+            self.assertEqual(names().count("page-turn"), before_turns,
+                             f"Hot-zone gesture caused a short page turn: {records('gesture:')[-1:]}")
+            self.assertEqual(len(records("page-click-")), before_clicks,
+                             "Hot-zone gesture emitted an accidental click")
+
+        turns = names().count("page-turn")
+        page_click(width // 2, height // 2)
+        wait_for(lambda: names().count("page-turn") == turns + 1,
+                 "Normal page click did not recover after a replayed gesture")
+        open_menu()
+        outside_close(width // 2, height // 2)
+        wait_reader()
+
+        # Selection temporarily leaves the website in control and pauses mapped turns.
+        selection_x, selection_y = width // 5, (height - 60) // 2 + 20
+        page_click(selection_x, selection_y)
+        wait_for(lambda: "selection-set" in names() and title_flags(wt_off),
+                 "Text selection did not pause PagePress")
+        no_turn("Page_Down", "next")
+        page_click(width // 3, boundary - 1)
+        wait_for(lambda: "selection-cleared" in names(), "Website could not clear selection")
+        wait_reader()
+
+        open_menu()
+        click(width * 3 // 10, 32)
+        wait_for(lambda: names().count("control-bookshelf") == 1, "Bookshelf action did not reach page")
+        self.assertIn("action bookshelf result=accepted", logs())
+        wait_reader()
+        open_menu()
+        click(width // 2, 32)
+        wait_for(lambda: names().count("control-contents") == 1, "Contents action did not reach page")
+        self.assertIn("action contents result=accepted", logs())
+        wait_reader()
+        page_turn("Page_Down", "next")
+        page_turn("Page_Up", "previous")
+        self.assertIn("input x11-mapped direction=next", logs())
+        self.assertIn("input x11-mapped direction=previous", logs())
+
+        # More restores the website controls, but keeps original geometry and mapped PagePress.
+        open_menu()
+        click(width * 7 // 10, 32)
+        wait_for(lambda: "action more result=accepted" in logs(), "More action was unavailable")
+        wait_toolbar("vvvvv")
+        wait_reader()
+        page_turn("Page_Down", "next")
+        page_turn("Page_Up", "previous")
+        self.assertEqual(toolbar_state(), "vvvvv", "Mapped page turn hid the original toolbar")
+        assert_layout_and_pixels()
+
+        if not mixed:
+            # The same invisible entry can toggle back to hiding without page reflow.
             open_menu()
             click(width * 7 // 10, 32)
-            wait_for(lambda: "action more result=accepted" in logs(), "More action was unavailable")
-            time.sleep(0.2)
-            self.assertEqual(page_events(), initial_page_events)
-            self.assertEqual({event for event in events if event.startswith("viewport-")},
-                             initial_viewports, "Menu changed the reading viewport")
-            self.assertEqual(window_id(), window, "Menu replaced the main window")
-
-            click(width // 2, height - 30)
-            wait_for(lambda: events.count("control-font") == 1,
-                     "More did not expose the website's original controls")
+            wait_toolbar("hhhhh")
+            wait_reader()
+            assert_layout_and_pixels()
             open_menu()
-            self.assertIn("menu controls bookshelf=0 contents=0 more=0", logs(),
-                          "Page actions must be unavailable over the website's modal dialog")
-            click(width * 9 // 10, 32)
-            self.assertEqual(process.wait(timeout=5), 0, logs())
-            self.assertIn("menu exit clicked", logs())
-            print("GTK viewport:", ", ".join(sorted(initial_viewports)))
+            click(width * 7 // 10, 32)
+            wait_toolbar("vvvvv")
+            wait_reader()
+
+        click(width // 2, height - 30)
+        wait_for(lambda: names().count("control-font") == 1 and title_flags(wt_off),
+                 "Official toolbar font dialogue did not pause PagePress")
+        no_turn("Page_Down", "next")
+        open_menu(compact=True)
+        controls = [line for line in logs().splitlines() if "menu controls " in line]
+        self.assertIn("bookshelf=0 contents=0 more=1", controls[-1],
+                      "Modal must pause page actions while retaining layout recovery")
+        # Dismissing the native menu must not dismiss the website's own dialog.
+        outside_close(width // 2, height // 2)
+        self.assertNotIn("modal-dismissed", names())
+        page_click(width // 3, boundary - 1)
+        wait_for(lambda: "modal-dismissed" in names(), "Website modal could not be dismissed")
+        wait_reader()
+        page_turn("Page_Down", "next")
+        page_turn("Page_Up", "previous")
+        self.assertEqual(toolbar_state(), "vvvvv")
+        assert_layout_and_pixels()
+
+        wait_for(lambda: "fixture-resource-404" in names(), "Fixture missing image did not fail")
+        wait_for(lambda: re.search(r"resources cycle=.* http4xx=[1-9][0-9]* ", logs()) is not None,
+                 "Missing resource was not included in diagnostic counts")
+        self.assertNotIn("fixture-missing-resource.png", logs(),
+                         "Resource diagnostic leaked the request path")
+
+        open_menu()
+        click(width * 9 // 10, 32)
+        self.assertEqual(process.wait(timeout=5), 0, logs())
+        self.assertIn("menu exit clicked", logs())
+        print(f"GTK viewport {width}x{height}; 20% boundary {boundary}; mixed={mixed}")
 
 
 if __name__ == "__main__":
