@@ -14,6 +14,7 @@ PROPERTIES = (
     "fsrkeypadPrevEnable",
     "fsrkeypadNextEnable",
 )
+USER_PREFERENCE = "keypadEnableUserSetting"
 
 
 class PagePressTests(unittest.TestCase):
@@ -50,6 +51,7 @@ class PagePressTests(unittest.TestCase):
             'printf "%s\\n" "$3" > "$TEST_LIPC/$2"\n',
         )
         self.set_properties((0, 1, 0))
+        (self.lipc / USER_PREFERENCE).write_text("1\n")
 
     def make_command(self, name, contents):
         path = self.bin / name
@@ -102,6 +104,7 @@ class PagePressTests(unittest.TestCase):
     def test_only_disabled_properties_are_changed_and_restored(self):
         self.add_device()
         self.run_script("enable")
+        self.assertEqual((self.state / "pagepress.preference").read_text(), "enabled\n")
         self.assertEqual(self.properties(), ("1", "1", "1"))
         self.assertEqual(self.written(), [f"{PROPERTIES[0]} 1", f"{PROPERTIES[2]} 1"])
         journal = self.state / "pagepress-fsr"
@@ -113,6 +116,42 @@ class PagePressTests(unittest.TestCase):
         self.assertEqual(self.properties(), ("0", "1", "0"))
         self.assertEqual(self.written()[-2:], [f"{PROPERTIES[2]} 0", f"{PROPERTIES[0]} 0"])
         self.assertFalse(journal.exists())
+        self.assertFalse((self.state / "pagepress.preference").exists())
+
+    def test_explicit_user_disable_prevents_manual_fsr_enable(self):
+        self.add_device()
+        (self.lipc / USER_PREFERENCE).write_text("0\n")
+        result = self.run_script("enable")
+        self.assertEqual(self.written(), [])
+        self.assertEqual(self.properties(), ("0", "1", "0"))
+        self.assertEqual((self.state / "pagepress.preference").read_text(), "disabled\n")
+        self.assertFalse((self.state / "pagepress-fsr").exists())
+        self.assertIn("keypadEnableUserSetting=0 source=lipc preference=disabled", result.stderr)
+        self.assertIn("explicitly disabled", result.stderr)
+
+    def test_unknown_user_preference_preserves_system_routing(self):
+        self.add_device()
+        (self.lipc / USER_PREFERENCE).unlink()
+        result = self.run_script("enable")
+        self.assertEqual(self.written(), [])
+        self.assertEqual((self.state / "pagepress.preference").read_text(), "unknown\n")
+        self.assertFalse((self.state / "pagepress-fsr").exists())
+        self.assertIn("source=lipc preference=unknown", result.stderr)
+        self.assertIn("using system routing", result.stderr)
+
+    def test_preference_refresh_requires_no_device_and_never_writes_settings(self):
+        marker = self.state / "pagepress.preference"
+        self.run_script("preference")
+        self.assertEqual(marker.read_text(), "enabled\n")
+
+        (self.lipc / USER_PREFERENCE).write_text("0\n")
+        self.run_script("preference")
+        self.assertEqual(marker.read_text(), "disabled\n")
+
+        (self.lipc / USER_PREFERENCE).write_text("invalid\n")
+        self.run_script("preference")
+        self.assertEqual(marker.read_text(), "unknown\n")
+        self.assertEqual(self.written(), [])
 
     def test_unreadable_property_causes_no_writes(self):
         self.add_device()

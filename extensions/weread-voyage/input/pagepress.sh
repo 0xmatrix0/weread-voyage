@@ -57,6 +57,31 @@ get_property() {
     esac
 }
 
+preference() {
+    # The stock Voyage WindowManager observes this global user preference.
+    # Independent evdev routing requires affirmative consent from that same
+    # setting. A missing or unreadable value leaves the WM in charge.
+    pending_preference="$preference_file.$$"
+    if ! rm -f "$preference_file"; then
+        log 'could not invalidate previous PagePress preference'
+        return 1
+    fi
+    preference_value=$(get_property keypadEnableUserSetting) || preference_value=unavailable
+    case "$preference_value" in
+        1) user_preference=enabled ;;
+        0) user_preference=disabled ;;
+        *) user_preference=unknown ;;
+    esac
+    if ! (umask 077; printf '%s\n' "$user_preference" > "$pending_preference") ||
+            ! mv -f "$pending_preference" "$preference_file"; then
+        rm -f "$pending_preference"
+        log 'could not persist PagePress preference'
+        return 1
+    fi
+    log "keypadEnableUserSetting=$preference_value source=lipc preference=$user_preference"
+    return 0
+}
+
 restore() {
     [ -d "$journal" ] || return 0
     failed=0
@@ -107,6 +132,19 @@ restore() {
 }
 
 enable() {
+    preference || return 1
+    case "$user_preference" in
+        enabled) ;;
+        disabled)
+            log 'FSR enable skipped: PagePress explicitly disabled in Kindle settings'
+            return 0
+            ;;
+        *)
+            log 'FSR enable skipped: user preference unconfirmed; using system routing'
+            return 0
+            ;;
+    esac
+
     if ! device=$(discover); then
         log 'FSR keypad with both page keys not found; leaving input settings intact'
         return 0
@@ -172,17 +210,24 @@ case "${1:-}" in
         discover
         exit $?
         ;;
-    enable|restore)
+    enable|preference|restore)
         [ -n "${2:-}" ] && [ -d "$2" ] || {
             log 'an existing session state directory is required'
             exit 2
         }
         journal="$2/pagepress-fsr"
+        preference_file="$2/pagepress.preference"
+        if [ "$1" = restore ]; then
+            marker_status=0
+            rm -f "$preference_file" || marker_status=1
+            restore || exit $?
+            exit "$marker_status"
+        fi
         "$1"
         exit $?
         ;;
     *)
-        printf 'Usage: %s discover | enable STATE_DIR | restore STATE_DIR\n' "$0" >&2
+        printf 'Usage: %s discover | preference STATE_DIR | enable STATE_DIR | restore STATE_DIR\n' "$0" >&2
         exit 2
         ;;
 esac
