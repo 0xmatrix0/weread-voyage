@@ -1,0 +1,29 @@
+{
+  "items": [
+    {
+      "name": "页航",
+      "items": [
+        {
+          "name": "打开微信读书",
+          "action": "./bin/launch.sh",
+          "params": "normal",
+          "exitmenu": true,
+          "status": false
+        },
+        {
+          "name": "no framework",
+          "action": "./bin/launch.sh",
+          "params": "no-framework",
+          "exitmenu": true,
+          "status": false
+        },
+        {
+          "name": "Exit · 返回首页",
+          "action": "./bin/exit.sh",
+          "exitmenu": true,
+          "status": false
+        }
+      ]
+    }
+  ]
+}
