@@ -15,6 +15,11 @@ if ! unregister_app; then
     notice "WeRead: unregister failed"
     exit 1
 fi
+if ! remove_waf; then
+    notice "WeRead: compatibility resource cleanup failed"
+    exit 1
+fi
+
 # The GTK host stores its cookies and certificate cache under our private
 # directory. Never follow a replacement parent link or accept a broader path
 # such as /var/local, where the system certificate database is located.

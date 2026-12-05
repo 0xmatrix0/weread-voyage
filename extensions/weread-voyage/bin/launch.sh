@@ -21,5 +21,35 @@ if ! command -v setsid >/dev/null 2>&1 || ! command -v flock >/dev/null 2>&1; th
     exit 1
 fi
 mkdir -p "$RUN_DIR" || exit 1
-nohup setsid sh "$BIN_DIR/supervisor.sh" "$mode" </dev/null >/dev/null 2>&1 &
+
+# Keep the monitors, and the optional native executable, independent of
+# USB storage. Some Kindle firmware mounts its USB tree without execution.
+WEREAD_RUNTIME_BIN_DIR=$(mktemp -d "$RUN_DIR/launch.XXXXXX") || exit 1
+export WEREAD_RUNTIME_BIN_DIR
+for script in common.sh supervisor.sh watchdog.sh power-exit.sh; do
+    cp "$BIN_DIR/$script" "$WEREAD_RUNTIME_BIN_DIR/$script" || {
+        discard_runtime_scripts
+        exit 1
+    }
+done
+if [ -f "$PAGEPRESS" ]; then
+    cp "$PAGEPRESS" "$WEREAD_RUNTIME_BIN_DIR/pagepress.sh" || {
+        discard_runtime_scripts
+        exit 1
+    }
+fi
+if [ -f "$HOST" ]; then
+    if ! cp "$HOST" "$WEREAD_RUNTIME_BIN_DIR/weread-host" ||
+            ! chmod 700 "$WEREAD_RUNTIME_BIN_DIR/weread-host"; then
+        rm -f "$WEREAD_RUNTIME_BIN_DIR/weread-host"
+    fi
+fi
+
+WEREAD_EXTENSION_DIR=$APP_DIR
+export WEREAD_EXTENSION_DIR
+cd "$WEREAD_RUNTIME_BIN_DIR" || {
+    discard_runtime_scripts
+    exit 1
+}
+nohup setsid sh "$WEREAD_RUNTIME_BIN_DIR/supervisor.sh" "$mode" </dev/null >/dev/null 2>&1 &
 exit 0

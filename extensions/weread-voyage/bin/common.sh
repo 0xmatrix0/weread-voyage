@@ -1,7 +1,11 @@
 #!/bin/sh
 
 # Sourced by scripts after resolving BIN_DIR.
-APP_DIR=$(CDPATH='' cd "$BIN_DIR/.." && pwd -P) || exit 1
+if [ -n "${WEREAD_EXTENSION_DIR:-}" ]; then
+    APP_DIR=$WEREAD_EXTENSION_DIR
+else
+    APP_DIR=$(CDPATH='' cd "$BIN_DIR/.." && pwd -P) || exit 1
+fi
 APP_ID=com.github.wereadvoyage.reader
 MGR=com.lab126.appmgrd
 HOME_APP=com.lab126.booklet.home
@@ -9,10 +13,19 @@ RUN_DIR=${WEREAD_RUN_DIR:-/var/run/weread-voyage}
 STATE_DIR=$RUN_DIR/session
 DATA_DIR=${WEREAD_DATA_DIR:-/var/local/weread-voyage}
 APPREG=${WEREAD_APPREG:-/var/local/appreg.db}
+# Keep public WAF resources separate from the engine's app-specific store
+# and from the private GTK data directory.
+WAF_DIR=${WEREAD_WAF_DIR:-/var/local/weread-voyage-ui/$APP_ID}
+WAF_PARENT=${WAF_DIR%/*}
+WAF_FILES='config.xml index.html header.html error.html shell.css shell.js native-controls.js native-header.js runtime-config.js'
 MESQUITE=${WEREAD_MESQUITE:-/usr/bin/mesquite}
 PROC_DIR=${WEREAD_PROC_DIR:-/proc}
 HOST=$APP_DIR/native/weread-host
 PAGEPRESS=$APP_DIR/input/pagepress.sh
+if [ -n "${WEREAD_RUNTIME_BIN_DIR:-}" ]; then
+    HOST=$WEREAD_RUNTIME_BIN_DIR/weread-host
+    PAGEPRESS=$WEREAD_RUNTIME_BIN_DIR/pagepress.sh
+fi
 START_TIMEOUT=${WEREAD_START_TIMEOUT:-30}
 POLL_SECONDS=${WEREAD_POLL_SECONDS:-1}
 SESSION_START_TIMEOUT=${WEREAD_SESSION_START_TIMEOUT:-120}
@@ -35,6 +48,40 @@ bounded_read() {
         positional) timeout -s KILL 5 "$@" 9>&- ;;
         *) "$@" 9>&- ;;
     esac
+}
+
+# A detached supervisor and watchdog use their own files on the private
+# runtime filesystem while the Kindle exports and remounts USB storage.
+discard_runtime_scripts() {
+    discard_path=${1:-${WEREAD_RUNTIME_BIN_DIR:-}}
+    case "$discard_path" in
+        "$RUN_DIR"/launch.*) ;;
+        *) return 0 ;;
+    esac
+    discard_name=${discard_path##*/}
+    case "$discard_name" in
+        launch.[a-zA-Z0-9][a-zA-Z0-9][a-zA-Z0-9][a-zA-Z0-9][a-zA-Z0-9][a-zA-Z0-9]) ;;
+        *) return 1 ;;
+    esac
+    [ "$discard_path" = "$RUN_DIR/$discard_name" ] || return 1
+    [ ! -L "$discard_path" ] || return 1
+    [ -e "$discard_path" ] || return 0
+    [ -d "$discard_path" ] || return 1
+    (
+        CDPATH='' cd "$discard_path" || exit 1
+        discard_real=$(pwd -P) || exit 1
+        runtime_real=$(CDPATH='' cd "$RUN_DIR" && pwd -P) || exit 1
+        [ "$discard_real" = "$runtime_real/$discard_name" ] || exit 1
+        # Remove only the launcher files we staged, never unknown content.
+        rm -f common.sh supervisor.sh watchdog.sh power-exit.sh pagepress.sh weread-host
+    ) || return 1
+    rmdir "$discard_path" 2>/dev/null || :
+}
+
+discard_session_runtime() {
+    session_runtime=$(read_record "$STATE_DIR/runtime_dir")
+    [ -n "$session_runtime" ] || return 0
+    discard_runtime_scripts "$session_runtime" || log "session runtime cleanup skipped"
 }
 
 # Diagnostics contain only fixed labels, numeric status and memory counters.
@@ -102,6 +149,30 @@ write_state() {
         mv -f "$STATE_DIR/$1.new" "$STATE_DIR/$1"
 }
 
+# A small always-on, non-sensitive snapshot for the most recent launch.
+# Only publish on backend/lifecycle transitions; detailed diagnostics stay opt-in.
+publish_launch_status() {
+    [ -f "$STATE_DIR/launch_mode" ] || return 0
+    [ -d "$APP_DIR" ] || return 0
+    {
+        for field in launch_mode backend requested_input input_mode launch_phase fallback \
+                pagepress_preference_at_ready gtk_probe_status gtk_exit_status launch_result; do
+            value=$(read_record "$STATE_DIR/$field")
+            printf '%s=%s\n' "$field" "${value:-none}"
+        done
+        if [ -f "$STATE_DIR/usb_exit_requested" ]; then
+            printf 'exit_source=usb\n'
+        fi
+    } > "$APP_DIR/last-launch.txt.new" 2>/dev/null &&
+        mv -f "$APP_DIR/last-launch.txt.new" "$APP_DIR/last-launch.txt" 2>/dev/null
+    return 0
+}
+
+launch_phase() {
+    write_state launch_phase "$1"
+    publish_launch_status
+}
+
 # Do not accept socket/DB errors or ambiguous strings as a GUI state.
 gui_state() {
     gui_status=$(bounded_read status lab126_gui 2>/dev/null)
@@ -122,19 +193,40 @@ wait_gui() {
     return 1
 }
 
+# Give the child permission to exec only after its exact process identity
+# is durable in the session journal. If the owner dies in between fork and
+# publication, the waiting child exits without changing the device state.
+spawn_recorded() {
+    spawn_record=$1
+    shift
+    spawn_owner=$(process_identity $$) || return 1
+    spawn_counter=$((${spawn_counter:-0} + 1))
+    spawn_gate="$STATE_DIR/child.$$.$spawn_counter.go"
+    (
+        while [ ! -f "$spawn_gate" ]; do
+            identity_alive "$spawn_owner" || exit 125
+            sleep "$POLL_SECONDS"
+        done
+        identity_alive "$spawn_owner" || exit 125
+        rm -f "$spawn_gate"
+        exec "$@"
+    ) 9>&- &
+    spawn_pid=$!
+    if ! record_identity "$spawn_pid" "$spawn_record" || ! : > "$spawn_gate"; then
+        kill "$spawn_pid" 2>/dev/null || :
+        wait "$spawn_pid" 2>/dev/null || :
+        rm -f "$spawn_gate"
+        return 1
+    fi
+}
+
 # The GUI-control commands and native backend probe must never leave recovery
 # waiting forever. Keep their actual process identity in the session journal.
 run_bounded() {
     command_limit=$1
     shift
-    "$@" 9>&- &
-    command_pid=$!
-    if ! record_identity "$command_pid" "$STATE_DIR/operation"; then
-        wait "$command_pid"
-        command_status=$?
-        rm -f "$STATE_DIR/operation"
-        return "$command_status"
-    fi
+    spawn_recorded "$STATE_DIR/operation" "$@" || return 1
+    command_pid=$spawn_pid
     while record_alive "$STATE_DIR/operation" && [ "$command_limit" -gt 0 ]; do
         sleep 1
         command_limit=$((command_limit - 1))
@@ -167,6 +259,11 @@ stop_gui() {
 
 restore_gui() {
     [ -f "$STATE_DIR/gui_restore" ] || return 0
+    # Re-check a running state after the stop child has been cancelled,
+    # allowing an already-accepted Upstart transition to become visible.
+    if [ "$(gui_state)" = running ]; then
+        sleep 1
+    fi
     if [ "$(gui_state)" != running ]; then
         # If the interrupted stop is still in progress, allow Upstart to
         # settle before the start request.
@@ -188,12 +285,106 @@ send_home() {
     fi
 }
 
-# SQL values are fixed except the installed WAF directory. The registered
-# command accepts a conventional USB extension path without metacharacters.
+# Require both application-owned path components. The stock /var/local
+# ancestor may be a system symlink, but neither of our directories may be.
+waf_parent_valid() {
+    case "$WAF_DIR" in "$WAF_PARENT/$APP_ID") ;; *) return 1 ;; esac
+    case "$WAF_PARENT" in /*/weread-voyage-ui) ;; *) return 1 ;; esac
+    [ ! -L "$WAF_PARENT" ] || return 1
+    [ -d "$WAF_PARENT" ] || return 1
+    waf_parent_real=$(CDPATH='' cd "$WAF_PARENT" && pwd -P) || return 1
+    waf_ancestor_real=$(CDPATH='' cd "${WAF_PARENT%/*}" && pwd -P) || return 1
+    [ "$waf_parent_real" = "$waf_ancestor_real/weread-voyage-ui" ]
+}
+
+waf_directory_valid() {
+    waf_parent_valid || return 1
+    [ ! -L "$WAF_DIR" ] || return 1
+    [ -d "$WAF_DIR" ] || return 1
+    waf_physical=$(CDPATH='' cd "$WAF_DIR" && pwd -P) || return 1
+    [ "$waf_physical" = "$waf_parent_real/$APP_ID" ]
+}
+
+prepare_waf() {
+    case "$WAF_DIR" in "$WAF_PARENT/$APP_ID") ;; *) return 1 ;; esac
+    case "$WAF_PARENT" in /*/weread-voyage-ui) ;; *) return 1 ;; esac
+    [ ! -L "$WAF_PARENT" ] && [ ! -L "$WAF_DIR" ] || return 1
+    [ -d "${WAF_PARENT%/*}" ] || return 1
+    if [ ! -e "$WAF_PARENT" ]; then
+        mkdir -m 755 "$WAF_PARENT" || return 1
+    fi
+    waf_parent_valid || return 1
+    if [ ! -e "$WAF_DIR" ]; then
+        mkdir -m 755 "$WAF_DIR" || return 1
+    fi
+    waf_directory_valid || return 1
+
+    # Prepare all resources in private session storage first. Resource
+    # updates then replace each known file atomically, leaving every other
+    # Mesquite-generated file (including any Cookie state) untouched.
+    [ -d "$APP_DIR/waf" ] && [ ! -L "$APP_DIR/waf" ] || return 1
+    waf_stage="$STATE_DIR/waf-assets"
+    mkdir -p "$waf_stage" || return 1
+    for waf_file in $WAF_FILES; do
+        if [ "$waf_file" = runtime-config.js ]; then
+            printf "window.WereadVoyageConfig = { pagePressMode: 'native' };\n" > "$waf_stage/$waf_file" || return 1
+        else
+            [ -f "$APP_DIR/waf/$waf_file" ] && [ ! -L "$APP_DIR/waf/$waf_file" ] || return 1
+            cp "$APP_DIR/waf/$waf_file" "$waf_stage/$waf_file" || return 1
+        fi
+        chmod 644 "$waf_stage/$waf_file" || return 1
+    done
+    (
+        CDPATH='' cd "$WAF_DIR" || exit 1
+        [ "$(pwd -P)" = "$waf_physical" ] || exit 1
+        for waf_file in $WAF_FILES; do
+            [ ! -L "$waf_file" ] || exit 1
+            if [ -e "$waf_file" ] && [ ! -f "$waf_file" ]; then exit 1; fi
+            # Reserved temp names can be retried after interruption.
+            waf_pending=".weread-$waf_file.new"
+            rm -f "$waf_pending" || exit 1
+            if [ -f "$waf_file" ] && cmp -s "$waf_stage/$waf_file" "$waf_file"; then
+                continue
+            fi
+            if ! cp "$waf_stage/$waf_file" "$waf_pending" ||
+                    ! chmod 644 "$waf_pending" || ! mv -f "$waf_pending" "$waf_file"; then
+                rm -f "$waf_pending"
+                exit 1
+            fi
+        done
+    )
+}
+
+remove_waf() {
+    case "$WAF_DIR" in "$WAF_PARENT/$APP_ID") ;; *) return 1 ;; esac
+    case "$WAF_PARENT" in /*/weread-voyage-ui) ;; *) return 1 ;; esac
+    [ ! -L "$WAF_PARENT" ] && [ ! -L "$WAF_DIR" ] || return 1
+    [ -e "$WAF_PARENT" ] || return 0
+    waf_parent_valid || return 1
+    if [ ! -e "$WAF_DIR" ]; then
+        rmdir "$WAF_PARENT" 2>/dev/null || :
+        return 0
+    fi
+    waf_directory_valid || return 1
+    (
+        CDPATH='' cd "$WAF_DIR" || exit 1
+        [ "$(pwd -P)" = "$waf_physical" ] || exit 1
+        for waf_file in $WAF_FILES; do
+            rm -f "$waf_file" ".weread-$waf_file.new" || exit 1
+        done
+    ) || return 1
+    # Mesquite may maintain its own session/cache files in this docroot.
+    # Retain them and remove the directory only when empty.
+    rmdir "$WAF_DIR" 2>/dev/null || :
+    rmdir "$WAF_PARENT" 2>/dev/null || :
+}
+
+# SQL values are fixed except the verified runtime WAF directory.
 register_app() {
-    case "$APP_DIR:$MESQUITE" in *[!a-zA-Z0-9_./:-]*) return 1 ;; esac
+    case "$WAF_DIR:$MESQUITE" in *[!a-zA-Z0-9_./:-]*) return 1 ;; esac
     [ -f "$APPREG" ] || return 1
-    [ -f "$APP_DIR/waf/config.xml" ] || return 1
+    waf_directory_valid || return 1
+    [ -f "$WAF_DIR/config.xml" ] && [ ! -L "$WAF_DIR/config.xml" ] || return 1
     sqlite3 "$APPREG" >/dev/null <<SQL
 .bail on
 .timeout 5000
@@ -205,7 +396,7 @@ INSERT INTO handlerIds(handlerId)
 DELETE FROM properties WHERE handlerId = '$APP_ID'
   AND name IN ('command', 'unloadPolicy', 'whisper-touch');
 INSERT INTO properties(handlerId, name, value)
-  VALUES ('$APP_ID', 'command', '$MESQUITE -l $APP_ID -c $APP_DIR/waf/');
+  VALUES ('$APP_ID', 'command', '$MESQUITE -l $APP_ID -c $WAF_DIR/');
 INSERT INTO properties(handlerId, name, value)
   VALUES ('$APP_ID', 'unloadPolicy', 'unloadOnPause');
 INSERT INTO properties(handlerId, name, value)
@@ -277,24 +468,36 @@ find_host() {
 }
 
 write_input_config() {
-    INPUT_MODE=native
+    INPUT_MODE=mapped
     if [ -f "$APP_DIR/pagepress.mode" ]; then
         case "$(cat "$APP_DIR/pagepress.mode")" in
-            mapped) INPUT_MODE=mapped ;;
-            native) ;;
-            *) log "invalid input mode; using native" ;;
+            mapped) ;;
+            native) INPUT_MODE=native ;;
+            *) log "invalid input mode; using mapped" ;;
         esac
     fi
     case "$INPUT_MODE" in
         mapped) HOST_INPUT=adapter ;;
         *) HOST_INPUT=system ;;
     esac
-    printf "window.WereadVoyageConfig = { pagePressMode: '%s' };\n" "$INPUT_MODE" > "$APP_DIR/waf/runtime-config.js.new" &&
-        mv -f "$APP_DIR/waf/runtime-config.js.new" "$APP_DIR/waf/runtime-config.js"
+    # Mesquite's independent docroot has its own generated native config.
+    return 0
 }
 
 request_stop() {
     : > "$STATE_DIR/exit_requested"
+}
+
+# Consume only an active session's USB request. Journal it before removing
+# the marker so a read-only/unmounted USB filesystem cannot lose the exit.
+stop_requested() {
+    if [ -f "$APP_DIR/exit.request" ]; then
+        if : > "$STATE_DIR/usb_exit_requested" && request_stop; then
+            rm -f "$APP_DIR/exit.request" 2>/dev/null || :
+            log "USB exit requested"
+        fi
+    fi
+    [ -f "$STATE_DIR/exit_requested" ]
 }
 
 run_input() {
@@ -306,6 +509,23 @@ run_input() {
         run_bounded 15 sh "$input_helper" "$input_action" "$STATE_DIR" >/dev/null 2>> "$APP_DIR/diagnostics.log"
     else
         run_bounded 15 sh "$input_helper" "$input_action" "$STATE_DIR" >/dev/null 2>&1
+    fi
+}
+
+# Re-read the user's own Kindle PagePress preference with no hardware
+# writes. Use a separate temp path from pagepress.sh's own atomic update so
+# a wake/focus request cannot inherit a stale enabled marker.
+refresh_pagepress_preference() {
+    preference_file="$STATE_DIR/pagepress.preference"
+    preference_tmp="$STATE_DIR/pagepress.preference.unknown.$$"
+    printf 'unknown\n' > "$preference_tmp" &&
+        mv -f "$preference_tmp" "$preference_file" || return 1
+    [ -f "$STATE_DIR/pagepress.sh" ] || return 0
+    if [ -f "$APP_DIR/diagnostics.enable" ]; then
+        bounded_read sh "$STATE_DIR/pagepress.sh" preference "$STATE_DIR" \
+            >/dev/null 2>> "$APP_DIR/diagnostics.log"
+    else
+        bounded_read sh "$STATE_DIR/pagepress.sh" preference "$STATE_DIR" >/dev/null 2>&1
     fi
 }
 

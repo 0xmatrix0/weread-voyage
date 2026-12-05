@@ -41,8 +41,9 @@ if [ ! -d "$STATE_DIR" ]; then
     record_identity "$leftover_pid" "$STATE_DIR/reader" || :
 fi
 
-if cleanup && rm -rf "$STATE_DIR"; then
-    exit 0
+if cleanup; then
+    discard_session_runtime
+    rm -rf "$STATE_DIR" && exit 0
 fi
 notice "WeRead: recovery pending"
 exit 1

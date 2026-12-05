@@ -2,6 +2,7 @@
 
 BIN_DIR=$(CDPATH='' cd "$(dirname "$0")" && pwd -P) || exit 1
 . "$BIN_DIR/common.sh"
+trap 'discard_runtime_scripts' EXIT
 
 # Match the stock Voyage display when KUAL omits the X11 environment.
 export DISPLAY="${DISPLAY:-:0.0}"
@@ -34,10 +35,20 @@ if [ -d "$STATE_DIR" ]; then
         notice "WeRead: run recovery first"
         exit 1
     fi
+    discard_session_runtime
     rm -rf "$STATE_DIR" || exit 1
 fi
+# If a USB marker remains after an earlier session, consume it before
+# creating this session. A new reading launch should not immediately exit.
+rm -f "$APP_DIR/exit.request" 2>/dev/null || exit 1
 mkdir "$STATE_DIR" || exit 1
 record_identity $$ "$STATE_DIR/owner" || { rmdir "$STATE_DIR"; exit 1; }
+if [ -n "${WEREAD_RUNTIME_BIN_DIR:-}" ]; then
+    write_state runtime_dir "$WEREAD_RUNTIME_BIN_DIR" || {
+        rm -rf "$STATE_DIR"
+        exit 1
+    }
+fi
 trap 'request_stop' TERM INT
 trap '' HUP
 
@@ -54,14 +65,26 @@ while ! record_alive "$STATE_DIR/watchdog"; do
     sleep 1
     watchdog_wait=$((watchdog_wait - 1))
 done
+# Once the watchdog is ready it owns the staged runtime files.
+trap - EXIT
 
 finish() {
     finish_status=$1
     trap '' TERM INT
+    stop_requested || :
     if cleanup; then
+        if [ "$finish_status" -eq 0 ]; then
+            write_state launch_result closed
+        else
+            write_state launch_result failed
+        fi
+        publish_launch_status
+        discard_session_runtime
         # Removing the journal is the completion signal for watchdog/exit.
         rm -rf "$STATE_DIR" || finish_status=1
     else
+        write_state launch_result recovery-pending
+        publish_launch_status
         notice "WeRead: recovery pending"
         finish_status=1
     fi
@@ -78,23 +101,42 @@ enable_pagepress() {
 }
 
 start_gtk() {
-    [ -x "$HOST" ] || return 1
-    run_bounded 8 "$HOST" --probe >/dev/null 2>&1 || return 1
-    mkdir -p "$DATA_DIR" || return 1
-    chmod 700 "$DATA_DIR" || return 1
-    rm -f "$STATE_DIR/host.ready"
-    write_state backend gtk || return 1
-    "$HOST" --run --app-dir "$APP_DIR" --cookie-file "$DATA_DIR/cookies.txt" \
-        --input "$HOST_INPUT" --ready-file "$STATE_DIR/host.ready" \
-        --awake-file "$STATE_DIR/pagepress.awake" 9>&- >/dev/null 2>&1 &
-    host_pid=$!
-    if ! record_identity "$host_pid" "$STATE_DIR/reader"; then
-        kill "$host_pid" 2>/dev/null || :
+    launch_phase gtk-probe
+    if [ ! -x "$HOST" ]; then
+        write_state fallback gtk-host-unavailable
+        publish_launch_status
         return 1
     fi
+    run_bounded 8 "$HOST" --probe >/dev/null 2>&1
+    probe_status=$?
+    write_state gtk_probe_status "$probe_status"
+    if [ "$probe_status" -ne 0 ]; then
+        write_state fallback gtk-probe-failed
+        publish_launch_status
+        return 1
+    fi
+    if ! mkdir -p "$DATA_DIR" || ! chmod 700 "$DATA_DIR"; then
+        write_state fallback gtk-data-unavailable
+        publish_launch_status
+        return 1
+    fi
+    rm -f "$STATE_DIR/host.ready"
+    write_state backend gtk || return 1
+    write_state input_mode "$INPUT_MODE" || return 1
+    launch_phase gtk-starting
+    if ! spawn_recorded "$STATE_DIR/reader" "$HOST" --run \
+            --app-dir "$APP_DIR" --cookie-file "$DATA_DIR/cookies.txt" \
+            --input "$HOST_INPUT" --ready-file "$STATE_DIR/host.ready" \
+            --awake-file "$STATE_DIR/pagepress.awake" \
+            --pagepress-preference-file "$STATE_DIR/pagepress.preference" >/dev/null 2>&1; then
+        write_state fallback gtk-spawn-failed
+        publish_launch_status
+        return 1
+    fi
+    host_pid=$spawn_pid
     remaining=$START_TIMEOUT
     while [ "$remaining" -gt 0 ] && record_alive "$STATE_DIR/reader"; do
-        [ ! -f "$STATE_DIR/exit_requested" ] || return 1
+        stop_requested && return 1
         if [ -f "$STATE_DIR/host.ready" ]; then
             log "gtk mapped"
             return 0
@@ -102,19 +144,31 @@ start_gtk() {
         sleep "$POLL_SECONDS"
         remaining=$((remaining - 1))
     done
+    if ! record_alive "$STATE_DIR/reader"; then
+        wait "$host_pid"
+        write_state gtk_exit_status "$?"
+        write_state fallback gtk-start-exited
+    else
+        write_state fallback gtk-start-timeout
+    fi
+    publish_launch_status
     log "gtk startup failed"
     return 1
 }
 
 start_mesquite() {
-    [ ! -f "$STATE_DIR/exit_requested" ] || return 1
-    register_app || { log "app registration failed"; return 1; }
-    [ ! -f "$STATE_DIR/exit_requested" ] || return 1
+    stop_requested && return 1
     write_state backend mesquite || return 1
+    write_state input_mode native || return 1
+    launch_phase mesquite-registering
+    [ -f "$STATE_DIR/waf_prepared" ] || return 1
+    register_app || { log "app registration failed"; return 1; }
+    stop_requested && return 1
+    launch_phase mesquite-starting
     run_bounded 8 lipc-set-prop "$MGR" start "app://$APP_ID" >/dev/null 2>&1 || return 1
     remaining=$START_TIMEOUT
     while [ "$remaining" -gt 0 ]; do
-        [ ! -f "$STATE_DIR/exit_requested" ] || return 1
+        stop_requested && return 1
         if reader_pid=$(find_mesquite); then
             record_identity "$reader_pid" "$STATE_DIR/reader" || return 1
             if [ "$(active_app)" = "$APP_ID" ]; then
@@ -130,50 +184,67 @@ start_mesquite() {
 }
 
 [ ! -f "$APP_DIR/uninstall.request" ] || finish 1
-[ ! -f "$STATE_DIR/exit_requested" ] || finish 0
+stop_requested && finish 0
 if [ -f "$PAGEPRESS" ]; then
     cp "$PAGEPRESS" "$STATE_DIR/pagepress.sh" || finish 1
 fi
+refresh_pagepress_preference || :
 log "launch mode=$mode"
 memory_snapshot entry
+write_state launch_mode "$mode"
+write_state launch_result starting
 if ! write_input_config; then
+    write_state requested_input "$INPUT_MODE"
+    launch_phase input-config-failed
     notice "WeRead: cannot prepare WAF"
     finish 1
 fi
+write_state requested_input "$INPUT_MODE"
+launch_phase preparing
+
+# Existing supervised readers focus through the session lock. An orphaned
+# Mesquite instance must close before updating its fixed public docroot.
+if reader_pid=$(find_mesquite); then
+    write_state backend mesquite || finish 1
+    record_identity "$reader_pid" "$STATE_DIR/reader" || finish 1
+    stop_reader keep-power || finish 1
+    rm -f "$STATE_DIR/backend" "$STATE_DIR/reader"
+fi
+
+# Prepare the compatibility app before either launch path, without storing
+# anything private in its public document root. GTK can still run if this
+# optional WAF preparation or registration fails.
+if prepare_waf; then
+    : > "$STATE_DIR/waf_prepared"
+    register_app || log "fallback registration unavailable"
+else
+    log "fallback WAF preparation failed"
+fi
 
 if [ "$mode" = no-framework ]; then
-    # Register before stopping the GUI because appmgr may need its DB cache.
-    # A GTK-capable device can still run even if this fallback is unavailable.
-    register_app || log "fallback registration unavailable"
+    launch_phase stopping-gui
     if ! stop_gui; then
         notice "WeRead: GUI stop failed"
         finish 1
     fi
 fi
 
-[ ! -f "$STATE_DIR/exit_requested" ] || finish 0
+stop_requested && finish 0
 # Listen before mapping the GTK window so its independent pressure-key path
 # starts with a known power state; this also supplies the emergency exit.
 if command -v lipc-wait-event >/dev/null 2>&1; then
-    sh "$BIN_DIR/power-exit.sh" 9>&- </dev/null >/dev/null 2>&1 &
-    record_identity "$!" "$STATE_DIR/power_watcher" || :
+    spawn_recorded "$STATE_DIR/power_watcher" sh "$BIN_DIR/power-exit.sh" \
+        </dev/null >/dev/null 2>&1 || :
 fi
 
-# Adopt a still-running registered WAF instead of ever opening a second
-# reading instance (for example after a previous manual appmgr launch).
-if reader_pid=$(find_mesquite); then
-    write_state backend mesquite || finish 1
-    record_identity "$reader_pid" "$STATE_DIR/reader" || finish 1
-    focus_reader || :
-    log "backend mesquite (adopted)"
-elif start_gtk; then
+if start_gtk; then
     log "backend gtk"
 else
     stop_reader keep-power || finish 1
     rm -f "$STATE_DIR/reader" "$STATE_DIR/backend" "$STATE_DIR/host.ready"
-    [ ! -f "$STATE_DIR/exit_requested" ] || finish 0
+    stop_requested && finish 0
     if ! start_mesquite; then
-        [ ! -f "$STATE_DIR/exit_requested" ] || finish 0
+        stop_requested && finish 0
         notice "WeRead: reader start failed"
         finish 1
     fi
@@ -184,12 +255,15 @@ fi
 # FSR properties can be enabled without racing the old KUAL application.
 enable_pagepress
 memory_snapshot ready
-
+preference_at_ready=$(read_record "$STATE_DIR/pagepress.preference")
+write_state pagepress_preference_at_ready "${preference_at_ready:-unknown}"
+write_state launch_result running
+launch_phase ready
 : > "$STATE_DIR/started"
 
 monitor_reader() {
     while record_alive "$STATE_DIR/reader"; do
-        [ ! -f "$STATE_DIR/exit_requested" ] || finish 0
+        stop_requested && finish 0
         if [ -f "$STATE_DIR/pagepress.awake" ] && ! record_alive "$STATE_DIR/power_watcher"; then
             # An abrupt loss of the event observer cannot leave the independent
             # pressure-key adapter enabled on a stale awake marker.
@@ -199,8 +273,13 @@ monitor_reader() {
                 signal_record "$STATE_DIR/reader" USR2
             fi
         fi
+        if [ -f "$STATE_DIR/pagepress.preference.request" ]; then
+            rm -f "$STATE_DIR/pagepress.preference.request"
+            refresh_pagepress_preference || :
+        fi
         if [ -f "$STATE_DIR/focus_requested" ]; then
             rm -f "$STATE_DIR/focus_requested"
+            refresh_pagepress_preference || :
             focus_reader || :
             log "focus requested"
         fi
@@ -215,18 +294,23 @@ if [ "$(read_record "$STATE_DIR/backend")" = gtk ]; then
     # Manual Exit and ordinary native exits take the existing cleanup path.
     wait "$host_pid"
     host_status=$?
+    write_state gtk_exit_status "$host_status"
     log "gtk exit status=$host_status"
-    if [ "$host_status" -eq 75 ] && [ ! -f "$STATE_DIR/exit_requested" ]; then
+    if [ "$host_status" -eq 75 ] && ! stop_requested; then
         log "compatibility window requested"
+        write_state fallback user-requested-compatibility
         rm -f "$STATE_DIR/reader" "$STATE_DIR/backend" "$STATE_DIR/host.ready"
         if ! start_mesquite; then
-            [ ! -f "$STATE_DIR/exit_requested" ] || finish 0
+            stop_requested && finish 0
             notice "WeRead: compatibility window failed"
             finish 1
         fi
         log "backend mesquite"
         enable_pagepress
         memory_snapshot compatibility_ready
+        preference_at_ready=$(read_record "$STATE_DIR/pagepress.preference")
+        write_state pagepress_preference_at_ready "${preference_at_ready:-unknown}"
+        launch_phase ready
         monitor_reader
     fi
 fi

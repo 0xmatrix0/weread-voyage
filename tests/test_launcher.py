@@ -20,6 +20,8 @@ MOCK_COMMAND = r'''#!/usr/bin/env python3
 import os
 from pathlib import Path
 import signal
+import shlex
+import sqlite3
 import subprocess
 import sys
 import time
@@ -63,6 +65,26 @@ elif name == "flock":
         fcntl.flock(int(args[1]), fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         sys.exit(1)
+elif name == "ps":
+    # Delay only the newly spawned GUI-operation child's identity lookup.
+    # If stop runs before that identity is durable, a late stop can undo
+    # watchdog recovery after killing the supervisor in this window.
+    if os.environ.get("MOCK_DELAY_GATE") == "yes" and "-p" in args:
+        target = args[args.index("-p") + 1]
+        session = Path(os.environ["WEREAD_RUN_DIR"]) / "session"
+        try:
+            owner = (session / "owner").read_text().split(":", 1)[0]
+            ppid = subprocess.check_output(
+                [os.environ["REAL_PS"], "-o", "ppid=", "-p", target],
+                text=True, stderr=subprocess.DEVNULL).strip()
+            if (ppid == owner and (session / "gui_restore").exists()
+                    and not (session / "operation").exists()
+                    and not (root / "gate.delay").exists()):
+                put("gate.delay", target)
+                time.sleep(4)
+        except (FileNotFoundError, subprocess.SubprocessError):
+            pass
+    os.execv(os.environ["REAL_PS"], [os.environ["REAL_PS"], *args])
 elif name == "status":
     if get("gui") == "running":
         print("lab126_gui start/running, process 123")
@@ -90,8 +112,12 @@ elif name == "lipc-set-prop":
             event("mesquite start rejected")
             sys.exit(1)
         if not active_pid():
+            with sqlite3.connect(os.environ["WEREAD_APPREG"]) as connection:
+                registered = connection.execute(
+                    "SELECT value FROM properties WHERE handlerId=? AND name='command'",
+                    ("com.github.wereadvoyage.reader",)).fetchone()[0]
             process = subprocess.Popen(
-                [os.environ["MOCK_MESQUITE_EXEC"], "-l", "com.github.wereadvoyage.reader"],
+                shlex.split(registered),
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL, start_new_session=True)
             put("mesquite.pid", process.pid)
@@ -121,6 +147,8 @@ elif name == "pidof":
         print(active_pid())
 elif name == "mesquite":
     event("mesquite running")
+    docroot = Path(args[args.index("-c") + 1])
+    put("mesquite.docroot", str(docroot))
     pid_dir = proc / str(os.getpid())
     pid_dir.mkdir(exist_ok=True)
     (pid_dir / "cmdline").write_bytes(("/usr/bin/mesquite\0" + "\0".join(args) + "\0").encode())
@@ -132,6 +160,14 @@ elif name == "mesquite":
         sys.exit(0)
     signal.signal(signal.SIGTERM, terminate)
     while True:
+        request = root / "mesquite-resource.request"
+        if request.exists():
+            # Exercise local header/error access after the USB application
+            # tree has disappeared, using the registered document root.
+            for resource in ("header.html", "error.html", "shell.css"):
+                if (docroot / resource).read_text():
+                    event("mesquite read " + resource)
+            request.unlink(missing_ok=True)
         time.sleep(.05)
 elif name == "weread-host":
     if args[0] == "--probe":
@@ -144,6 +180,7 @@ elif name == "weread-host":
     signal.signal(signal.SIGUSR1, lambda s, f: event("gtk focus"))
     signal.signal(signal.SIGUSR2, lambda s, f: event("gtk power changed"))
     put("host.pid", os.getpid())
+    put("host.preference-file", args[args.index("--pagepress-preference-file") + 1])
     event("gtk run " + args[args.index("--input") + 1])
     cookie = Path(args[args.index("--cookie-file") + 1])
     cookie.touch()
@@ -167,12 +204,15 @@ class LauncherTests(unittest.TestCase):
         self.app = self.root / "weread-voyage"
         self.app.mkdir()
         shutil.copytree(SOURCE / "bin", self.app / "bin")
-        (self.app / "waf").mkdir()
-        shutil.copyfile(SOURCE / "waf/config.xml", self.app / "waf/config.xml")
+        shutil.copytree(SOURCE / "waf", self.app / "waf")
         (self.app / "native").mkdir()
         (self.app / "input").mkdir()
         (self.app / "input/pagepress.sh").write_text(
             '#!/bin/sh\nprintf "input %s\\n" "$1" >> "$TEST_ROOT/events"\n'
+            'case "$1" in preference|enable)\n'
+            '  value=$(cat "$TEST_ROOT/pagepress-preference" 2>/dev/null) || value=enabled\n'
+            '  printf "%s\\n" "$value" > "$2/pagepress.preference"\n'
+            ';; esac\n'
         )
         self.mocks = self.root / "commands"
         self.mocks.mkdir()
@@ -188,6 +228,7 @@ class LauncherTests(unittest.TestCase):
         self.run_dir = self.root / "run"
         self.session = self.run_dir / "session"
         self.db = self.root / "appreg.db"
+        self.waf = self.root / "weread-voyage-ui" / APP_ID
         self.data = self.root / "private" / "weread-voyage"
         self.env = {
             **os.environ,
@@ -196,7 +237,9 @@ class LauncherTests(unittest.TestCase):
             "WEREAD_RUN_DIR": str(self.run_dir),
             "WEREAD_DATA_DIR": str(self.data),
             "WEREAD_APPREG": str(self.db),
+            "WEREAD_WAF_DIR": str(self.waf),
             "WEREAD_PROC_DIR": str(self.root / "proc"),
+            "REAL_PS": shutil.which("ps"),
             "WEREAD_POLL_SECONDS": ".1",
             "WEREAD_START_TIMEOUT": "25",
             "WEREAD_MESQUITE": str(self.mocks / "mesquite"),
@@ -261,7 +304,7 @@ class LauncherTests(unittest.TestCase):
         self.ready()
         self.run_script("launch.sh", "no-framework")
         self.wait_for(lambda: "gtk focus" in self.events())
-        self.assertEqual(self.events().count("gtk run system"), 1)
+        self.assertEqual(self.events().count("gtk run adapter"), 1)
         self.assertNotIn("gui stop", self.events())
         self.run_script("exit.sh")
         self.completed()
@@ -282,6 +325,10 @@ class LauncherTests(unittest.TestCase):
     def test_manual_recovery_when_both_monitors_die(self):
         self.run_script("launch.sh", "no-framework")
         self.ready()
+        staged = Path((self.session / "runtime_dir").read_text().strip())
+        unrelated = self.run_dir / "launch.ABC123"
+        unrelated.mkdir()
+        (unrelated / "common.sh").write_text("preserve unrelated launch")
         watchdog_pid = int((self.session / "watchdog").read_text().split(":", 1)[0])
         owner_pid = int((self.session / "owner").read_text().split(":", 1)[0])
         os.kill(watchdog_pid, signal.SIGKILL)
@@ -291,6 +338,34 @@ class LauncherTests(unittest.TestCase):
         self.assertIn("gtk terminated", self.events())
         self.assertIn("input restore", self.events())
         self.assertEqual((self.root / "gui").read_text(), "running")
+        self.assertFalse(staged.exists())
+        self.assertEqual((unrelated / "common.sh").read_text(), "preserve unrelated launch")
+
+    def test_supervisor_cleans_staged_files_after_watchdog_dies(self):
+        self.run_script("launch.sh", "normal")
+        self.ready()
+        staged = Path((self.session / "runtime_dir").read_text().strip())
+        watchdog_pid = int((self.session / "watchdog").read_text().split(":", 1)[0])
+        os.kill(watchdog_pid, signal.SIGKILL)
+        self.run_script("exit.sh")
+        self.completed()
+        self.assertFalse(staged.exists())
+
+    def test_gui_stop_is_gated_until_operation_record_is_published(self):
+        self.env["MOCK_DELAY_GATE"] = "yes"
+        (self.mocks / "ps").symlink_to(self.command_file)
+        self.run_script("launch.sh", "no-framework")
+        self.wait_for((self.root / "gate.delay").exists)
+        self.assertFalse((self.session / "operation").exists())
+        self.assertNotIn("gui stop", self.events())
+        owner_pid = int((self.session / "owner").read_text().split(":", 1)[0])
+        os.kill(owner_pid, signal.SIGKILL)
+        self.completed()
+        # A gate-less child would still be free to stop the GUI after the
+        # watchdog's cleanup. The unpublished child must never execute stop.
+        time.sleep(1)
+        self.assertNotIn("gui stop", self.events())
+        self.assertEqual((self.root / "gui").read_text(), "running")
 
     def test_gtk_explicit_compatibility_keeps_no_framework_session(self):
         self.run_script("launch.sh", "no-framework")
@@ -299,7 +374,7 @@ class LauncherTests(unittest.TestCase):
         (self.root / "gtk-compatible.request").touch()
         self.wait_for(lambda: self.events().count("input enable") == 2)
         self.assertEqual((self.session / "backend").read_text().strip(), "mesquite")
-        self.assertEqual(self.events().count("gtk run system"), 1)
+        self.assertEqual(self.events().count("gtk run adapter"), 1)
         self.assertEqual(self.events().count("mesquite start"), 1)
         self.assertNotIn("gui start", self.events())
         self.assertNotIn("home", self.events())
@@ -314,7 +389,7 @@ class LauncherTests(unittest.TestCase):
         (self.root / "gtk-compatible.request").touch()
         self.completed()
         self.assertEqual(self.events().count("mesquite start rejected"), 1)
-        self.assertEqual(self.events().count("gtk run system"), 1)
+        self.assertEqual(self.events().count("gtk run adapter"), 1)
         self.assertEqual((self.root / "gui").read_text(), "running")
 
     def test_gtk_normal_child_exit_does_not_fallback(self):
@@ -343,7 +418,12 @@ class LauncherTests(unittest.TestCase):
                 "SELECT name,value FROM properties WHERE handlerId=?", (APP_ID,)
             ))
         self.assertIn("-l " + APP_ID, properties["command"])
+        self.assertIn("-c " + str(self.waf) + "/", properties["command"])
+        self.assertNotIn(str(self.app) + "/", properties["command"])
         self.assertEqual(properties["whisper-touch"], "supported")
+        cookie = self.waf / "privateCookies"
+        cookie.write_text("mesquite-state")
+        cookie.chmod(0o600)
 
         self.run_script("launch.sh", "normal")
         self.wait_for(lambda: "mesquite focus" in self.events())
@@ -353,6 +433,9 @@ class LauncherTests(unittest.TestCase):
         self.completed()
         self.assertIn("mesquite terminated", self.events())
         self.assertFalse((self.app / "uninstall.request").exists())
+        self.assertEqual(cookie.read_text(), "mesquite-state")
+        self.assertEqual(cookie.stat().st_mode & 0o777, 0o600)
+        self.assertFalse((self.waf / "header.html").exists())
         with sqlite3.connect(self.db) as connection:
             self.assertEqual(
                 connection.execute("SELECT * FROM handlerIds").fetchall(),
@@ -410,6 +493,200 @@ class LauncherTests(unittest.TestCase):
         self.assertTrue((self.app / "uninstall.request").exists())
         self.assertEqual((stock / "certman/revoked.db").read_text(), "system")
 
+    def launch_status(self):
+        try:
+            return dict(line.split("=", 1) for line in
+                        (self.app / "last-launch.txt").read_text().splitlines())
+        except FileNotFoundError:
+            return {}
+
+    def test_usb_exit_survives_exported_storage_and_preserves_cookies(self):
+        source_host = self.app / "native/weread-host"
+        # Simulate a USB-distributed file that cannot execute in place. Make
+        # this a regular copy so its mode cannot affect the other mock tools.
+        source_host.unlink()
+        shutil.copyfile(self.command_file, source_host)
+        source_host.chmod(0o644)
+        self.run_script("launch.sh", "normal")
+        self.ready()
+        self.wait_for(lambda: self.launch_status().get("launch_phase") == "ready")
+        status = self.launch_status()
+        self.assertEqual(status["backend"], "gtk")
+        self.assertEqual(source_host.stat().st_mode & 0o777, 0o644)
+        self.assertEqual(status["requested_input"], "mapped")
+        self.assertEqual(status["input_mode"], "mapped")
+        self.assertEqual(status["gtk_probe_status"], "0")
+        cookie = self.data / "cookies.txt"
+        cookie.write_text("session-existing")
+        self.assertIn("gtk run adapter", self.events())
+
+        exported = self.root / "exported-app"
+        self.app.rename(exported)
+        try:
+            (exported / "exit.request").touch()
+            time.sleep(.5)
+            self.assertTrue(self.session.exists())
+        finally:
+            exported.rename(self.app)
+        self.completed()
+        self.assertFalse((self.app / "exit.request").exists())
+        self.assertEqual(cookie.read_text(), "session-existing")
+        self.assertEqual(self.launch_status()["exit_source"], "usb")
+        self.assertEqual(self.launch_status()["launch_result"], "closed")
+
+    def test_usb_exit_mesquite_and_stale_marker_next_launch(self):
+        self.env["MOCK_GTK"] = "no"
+        self.run_script("launch.sh", "no-framework")
+        self.ready()
+        self.wait_for(lambda: self.launch_status().get("launch_phase") == "ready")
+        self.assertEqual(self.launch_status()["backend"], "mesquite")
+        self.assertEqual(self.launch_status()["requested_input"], "mapped")
+        self.assertEqual(self.launch_status()["input_mode"], "native")
+        self.assertEqual(self.launch_status()["fallback"], "gtk-probe-failed")
+        self.assertEqual(self.launch_status()["gtk_probe_status"], "1")
+        self.assertEqual((self.root / "mesquite.docroot").read_text(), str(self.waf))
+        self.assertEqual(self.waf.stat().st_mode & 0o777, 0o755)
+        self.assertEqual((self.waf / "header.html").stat().st_mode & 0o777, 0o644)
+        self.assertFalse((self.waf / "reader-adapter.js").exists())
+        exported = self.root / "exported-app"
+        self.app.rename(exported)
+        try:
+            (self.root / "mesquite-resource.request").touch()
+            self.wait_for(lambda: "mesquite read header.html" in self.events()
+                          and "mesquite read error.html" in self.events())
+            (exported / "exit.request").touch()
+            self.assertTrue(self.session.exists())
+        finally:
+            exported.rename(self.app)
+        self.completed()
+        self.assertFalse((self.app / "exit.request").exists())
+        self.assertEqual((self.root / "gui").read_text(), "running")
+
+        # A marker leftover while no reader runs applies to the old session.
+        (self.app / "exit.request").touch()
+        self.env["MOCK_GTK"] = "yes"
+        self.run_script("launch.sh", "normal")
+        self.wait_for(lambda: self.events().count("input enable") == 2)
+        self.assertTrue(self.session.exists())
+        self.assertFalse((self.app / "exit.request").exists())
+        self.run_script("exit.sh")
+        self.completed()
+
+    def test_waf_update_preserves_unknown_mesquite_state(self):
+        self.env["MOCK_GTK"] = "no"
+        self.run_script("launch.sh", "normal")
+        self.ready()
+        cookie = self.waf / "privateCookies"
+        cookie.write_text("retained")
+        cookie.chmod(0o600)
+        original = (self.waf / "header.html").read_text()
+        self.run_script("exit.sh")
+        self.completed()
+        updated = original + "\n<!-- updated resource -->\n"
+        (self.app / "waf/header.html").write_text(updated)
+
+        self.run_script("launch.sh", "normal")
+        self.wait_for(lambda: self.events().count("input enable") == 2)
+        self.assertEqual((self.waf / "header.html").read_text(), updated)
+        self.assertEqual(cookie.read_text(), "retained")
+        self.assertEqual(cookie.stat().st_mode & 0o777, 0o600)
+        self.run_script("exit.sh")
+        self.completed()
+
+    def test_waf_parent_symlink_is_rejected_without_touching_target(self):
+        stock = self.root / "stock-mesquite"
+        target = stock / APP_ID
+        target.mkdir(parents=True)
+        sentinel = target / "config.xml"
+        sentinel.write_text("stock")
+        sentinel.chmod(0o600)
+        self.waf.parent.symlink_to(stock, target_is_directory=True)
+        self.env["MOCK_GTK"] = "no"
+        self.run_script("launch.sh", "normal")
+        self.completed()
+        self.assertNotIn("mesquite start", self.events())
+        self.assertEqual(sentinel.read_text(), "stock")
+        self.assertEqual(sentinel.stat().st_mode & 0o777, 0o600)
+        self.assertTrue(self.waf.parent.is_symlink())
+
+    def test_waf_resource_symlink_is_rejected_without_touching_target(self):
+        stock = self.root / "private-system-state"
+        stock.write_text("keep")
+        stock.chmod(0o600)
+        self.waf.mkdir(parents=True)
+        (self.waf / "config.xml").symlink_to(stock)
+        self.env["MOCK_GTK"] = "no"
+        self.run_script("launch.sh", "normal")
+        self.completed()
+        self.assertNotIn("mesquite start", self.events())
+        self.assertEqual(stock.read_text(), "keep")
+        self.assertEqual(stock.stat().st_mode & 0o777, 0o600)
+        self.assertTrue((self.waf / "config.xml").is_symlink())
+
+    def test_explicit_native_input_preference_is_preserved(self):
+        preference = self.app / "pagepress.mode"
+        preference.write_text("native\n")
+        self.run_script("launch.sh", "normal")
+        self.ready()
+        self.wait_for(lambda: self.launch_status().get("launch_phase") == "ready")
+        self.assertEqual(preference.read_text(), "native\n")
+        self.assertEqual(self.launch_status()["requested_input"], "native")
+        self.assertEqual(self.launch_status()["input_mode"], "native")
+        self.assertIn("gtk run system", self.events())
+        self.run_script("exit.sh")
+        self.completed()
+
+    def test_pagepress_preference_rechecked_at_start_focus_and_wake(self):
+        user_setting = self.root / "pagepress-preference"
+        user_setting.write_text("disabled")
+        self.run_script("launch.sh", "normal")
+        self.ready()
+        marker = self.session / "pagepress.preference"
+        self.wait_for(lambda: marker.read_text().strip() == "disabled")
+        self.assertEqual((self.root / "host.preference-file").read_text(), str(marker))
+        self.wait_for(lambda: self.launch_status().get("launch_phase") == "ready")
+        self.assertEqual(self.launch_status()["pagepress_preference_at_ready"], "disabled")
+
+        user_setting.write_text("enabled")
+        marker.unlink()
+        (self.session / "pagepress.preference.request").touch()
+        self.wait_for(lambda: marker.exists() and marker.read_text().strip() == "enabled")
+
+        awake = self.session / "pagepress.awake"
+        queue = self.root / "power-events"
+        queue.write_text("goingToScreenSaver 2\n")
+        self.wait_for(lambda: not awake.exists())
+        user_setting.write_text("disabled")
+        with queue.open("a") as stream:
+            stream.write("outOfScreenSaver 1\n")
+        self.wait_for(awake.exists)
+        self.assertEqual(marker.read_text().strip(), "disabled")
+        self.run_script("exit.sh")
+        self.completed()
+
+    def test_power_state_button_transitions_do_not_double_count_or_count_hall(self):
+        (self.root / "power-state").write_text("Active")
+        self.run_script("launch.sh", "normal")
+        self.ready()
+        awake = self.session / "pagepress.awake"
+        self.wait_for(awake.exists)
+        queue = self.root / "power-events"
+        queue.write_text(
+            "goingToScreenSaver 2\nPowerButtonQuickPress\n"
+            "goingToScreenSaver 2\n"
+            "outOfScreenSaver 1\nPowerButtonQuickPress\n"
+        )
+        self.wait_for(lambda: self.events().count("gtk power changed") >= 2)
+        self.assertTrue(self.session.exists())
+        with queue.open("a") as stream:
+            stream.write("goingToScreenSaver 4\noutOfScreenSaver 6\n")
+        self.wait_for(lambda: self.events().count("gtk power changed") >= 4)
+        self.assertTrue(self.session.exists())
+        with queue.open("a") as stream:
+            stream.write("goingToScreenSaver 2\noutOfScreenSaver 1\n"
+                         "goingToScreenSaver 2\n")
+        self.completed()
+
     def test_power_events_restore_input_and_request_emergency_exit(self):
         self.run_script("launch.sh", "normal")
         self.ready()
@@ -463,7 +740,7 @@ class LauncherTests(unittest.TestCase):
         self.completed()
         self.assertEqual(cookie.read_text(), "test-cookie")
         self.assertEqual(self.events().count("gtk run adapter"), 2)
-        self.assertIn("pagePressMode: 'mapped'", (self.app / "waf/runtime-config.js").read_text())
+        self.assertIn("pagePressMode: 'native'", (self.app / "waf/runtime-config.js").read_text())
 
 
 if __name__ == "__main__":

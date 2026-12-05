@@ -43,28 +43,97 @@ trap finish_watcher HUP TERM INT
 # Open the FIFO, then read the initial state once the event subscription has
 # been started. If the listener fails, EOF clears the awake marker.
 exec 3< "$event_pipe"
-if [ "$(bounded_read lipc-get-prop com.lab126.powerd state 2>/dev/null)" = active ]; then
+initial_state=$(bounded_read lipc-get-prop com.lab126.powerd state 2>/dev/null |
+    tr '[:upper:]' '[:lower:]')
+if [ "$initial_state" = active ]; then
     set_awake yes
 else
     set_awake no
 fi
 
-first_press=0
-presses=0
+# The original PowerButtonQuickPress event is not delivered on every
+# firmware. KOReader also observes goingToScreenSaver 2 (button suspend)
+# and outOfScreenSaver 1 (button wake). Count those as an independent
+# alternating sequence; direct and state events from the same press must
+# never be combined into a single counter.
+first_quick=0
+quick_presses=0
+first_transition=0
+button_transitions=0
+last_transition=
+
+event_source() {
+    printf '%s\n' "${1#*$2}" | awk '
+        {
+            sub(/^[[:space:]\[=:,]+/, "")
+            if (match($0, /^[0-9]+/)) print substr($0, RSTART, RLENGTH)
+        }
+    '
+}
+
+button_transition() {
+    now=$(date +%s)
+    if [ "$((now - first_transition))" -gt 8 ]; then
+        first_transition=$now
+        button_transitions=0
+        last_transition=
+    fi
+    if [ "$last_transition" != "$1" ]; then
+        last_transition=$1
+        button_transitions=$((button_transitions + 1))
+    fi
+    [ "$button_transitions" -ge 3 ]
+}
+
+quick_press() {
+    now=$(date +%s)
+    if [ "$((now - first_quick))" -gt 8 ]; then
+        first_quick=$now
+        quick_presses=0
+    fi
+    quick_presses=$((quick_presses + 1))
+    [ "$quick_presses" -ge 3 ]
+}
+
 while IFS= read -r event <&3; do
     case "$event" in
-        *goingToScreenSaver*|*readyToSuspend*) set_awake no ;;
-        *outOfScreenSaver*) set_awake yes ;;
-        *PowerButtonQuickPress*)
-            now=$(date +%s)
-            if [ "$((now - first_press))" -gt 8 ]; then
-                first_press=$now
-                presses=0
+        *goingToScreenSaver*)
+            set_awake no
+            if [ "$(event_source "$event" goingToScreenSaver)" = 2 ]; then
+                if button_transition sleep; then
+                    request_stop
+                    log "power exit requested (button state)"
+                    break
+                fi
+            else
+                button_transitions=0
+                first_transition=0
+                last_transition=
             fi
-            presses=$((presses + 1))
-            if [ "$presses" -ge 3 ]; then
+            ;;
+        *readyToSuspend*) set_awake no ;;
+        *outOfScreenSaver*)
+            # Invalidate the old state before a read-only user-preference
+            # refresh; then allow mapping only on confirmed wake.
+            set_awake no
+            refresh_pagepress_preference || :
+            set_awake yes
+            if [ "$(event_source "$event" outOfScreenSaver)" = 1 ]; then
+                if button_transition wake; then
+                    request_stop
+                    log "power exit requested (button state)"
+                    break
+                fi
+            else
+                button_transitions=0
+                first_transition=0
+                last_transition=
+            fi
+            ;;
+        *PowerButtonQuickPress*)
+            if quick_press; then
                 request_stop
-                log "power exit requested"
+                log "power exit requested (quick press)"
                 break
             fi
             ;;
