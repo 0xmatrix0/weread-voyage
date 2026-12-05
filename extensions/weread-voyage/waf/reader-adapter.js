@@ -466,6 +466,9 @@
 
     function pureToolbar(bar, targets) {
         var descendants = bar.getElementsByTagName("*");
+        if (descendants.length > 160) {
+            return false;
+        }
         var i;
         for (i = -1; i < descendants.length; i += 1) {
             var element = i === -1 ? bar : descendants[i];
@@ -592,20 +595,20 @@
         }
 
         function restoreControl(entry, element) {
-                var style = element.style;
-                // Preserve a new style set by the website while we were hiding
-                // this control. Never change layout or another CSS property.
-                if (style.getPropertyValue("visibility") === "hidden" &&
-                        style.getPropertyPriority("visibility") === "important") {
-                    if (entry.value) {
-                        style.setProperty("visibility", entry.value, entry.priority);
-                    } else {
-                        style.removeProperty("visibility");
-                    }
+            var style = element.style;
+            // Preserve a new style set by the website while we were hiding
+            // this control. Never change layout or another CSS property.
+            if (style.getPropertyValue("visibility") === "hidden" &&
+                    style.getPropertyPriority("visibility") === "important") {
+                if (entry.value) {
+                    style.setProperty("visibility", entry.value, entry.priority);
+                } else {
+                    style.removeProperty("visibility");
                 }
-                if (attr(element, visualMarker) === entry.marker) {
-                    element.removeAttribute(visualMarker);
-                }
+            }
+            if (attr(element, visualMarker) === entry.marker) {
+                element.removeAttribute(visualMarker);
+            }
         }
 
         function restore() {
@@ -632,8 +635,13 @@
             var nodes = element.getElementsByTagName("*");
             var i;
             for (i = 0; i < nodes.length; i += 1) {
-                if (computed(nodes[i]).visibility === "visible" && visible(nodes[i], patches)) {
-                    return false;
+                // CSS permits a descendant to override inherited visibility,
+                // even if its ancestor is hidden or carries aria-hidden.
+                if (computed(nodes[i]).visibility === "visible") {
+                    var bounds = rect(nodes[i]);
+                    if (bounds.width > 0 && bounds.height > 0) {
+                        return false;
+                    }
                 }
             }
             return true;
@@ -836,8 +844,11 @@
         }
 
         function invoke(name) {
-            refresh(true);
             try {
+                if (toolbar && hasOverlay(document, toolbar)) {
+                    return false;
+                }
+                refresh(true);
                 if (!controls || hasOverlay(document, toolbar)) {
                     return false;
                 }
@@ -900,6 +911,9 @@
             },
             canTurnPage: function () {
                 try {
+                    if (toolbar && hasOverlay(document, toolbar)) {
+                        return false;
+                    }
                     refresh();
                     return !disposed && !!controls && !hasOverlay(document, toolbar) &&
                         (!disabled(controls.previous) || !disabled(controls.next));
