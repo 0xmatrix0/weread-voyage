@@ -28,16 +28,15 @@ button[disabled] {
 }
 
 .toolbar {
-    display: table;
-    table-layout: fixed;
+    overflow: hidden;
     width: 100%;
     border-bottom: 1px solid #111;
 }
 
 .toolbar button {
-    display: table-cell;
     float: left;
     width: 25%;
+    -webkit-box-sizing: border-box;
     box-sizing: border-box;
     padding: 10px 3px;
     border-width: 0 1px 0 0;
@@ -48,6 +47,7 @@ button[disabled] {
 }
 
 .message-area {
+    display: block;
     padding: 46px 24px;
     text-align: center;
 }

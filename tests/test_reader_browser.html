@@ -1,0 +1,161 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+    <meta charset="utf-8">
+    <style>
+        html, body { height: 100%; margin: 0; }
+        body { font: 16px sans-serif; }
+        #layout { position: absolute; inset: 0; display: flex; flex-direction: column; }
+        main { flex: 1; overflow: hidden; }
+        footer { height: 50px; display: flex; flex-shrink: 0; background: #eee; }
+        footer button { flex: 1; }
+        .fixed main { position: absolute; top: 0; left: 0; right: 0; }
+        .fixed footer { position: absolute; bottom: 0; left: 0; right: 0; }
+        .fixed.no-reflow main { height: calc(100% - 50px); }
+        [role='dialog'] { position: absolute; top: 20px; left: 20px; width: 150px; height: 150px; background: white; }
+    </style>
+    <script src="../extensions/weread-voyage/waf/reader-adapter.js"></script>
+</head>
+<body>
+<script>
+    // A synthetic page, not a copy of a website or account data.
+    const results = [];
+    function check(condition, message) {
+        if (!condition) throw new Error(message);
+    }
+    function record(name, fn) {
+        try { fn(); results.push({ name, passed: true }); }
+        catch (error) { results.push({ name, passed: false, error: error.message }); }
+    }
+    function fixture(layout = '', regionStyle = '', toolbarStyle = '') {
+        document.body.innerHTML = `<div id="layout" class="${layout}">
+            <main id="reader-content" style="${regionStyle}"><p id="reading-line">合成测试书页文字</p></main>
+            <footer id="toolbar" style="${toolbarStyle}">
+                <button id="shelf">书架</button><button id="contents" aria-label="目录">章节</button>
+                <button id="font">字体</button><button id="previous">上一页</button><button id="next">下一页</button>
+            </footer></div>`;
+    }
+    function node(id) { return document.getElementById(id); }
+    function shown(element) { return getComputedStyle(element).display !== 'none'; }
+    function bottom(element) { return element.getBoundingClientRect().bottom; }
+    record('flex reading area fills the released toolbar space and original actions work', () => {
+        fixture();
+        const area = node('reader-content');
+        const originalBottom = bottom(area);
+        const bar = node('toolbar');
+        let shelf = 0, contents = 0;
+        node('shelf').onclick = () => { shelf += 1; };
+        node('contents').onclick = () => { contents += 1; };
+        const reader = WereadReader.create(document);
+        check(reader.refresh().reason === 'toolbar-folded', 'flex toolbar should fold');
+        check(!shown(bar), 'toolbar should be hidden');
+        check(bottom(area) - originalBottom >= 49, 'flex area should fill toolbar space');
+        check(reader.bookshelf() && shelf === 1, 'shelf button should fire once');
+        check(reader.contents() && contents === 1, 'contents button should fire once');
+        reader.refresh();
+        check(shelf + contents === 2, 'refresh should not activate controls');
+        check(reader.showToolbar() && shown(bar), 'more should reveal the original toolbar');
+        check(bottom(area) === originalBottom, 'more should restore normal reading layout');
+        check(reader.hideToolbar(), 'close more should fold toolbar again');
+        reader.dispose();
+        check(shown(bar) && bottom(area) === originalBottom, 'dispose should restore geometry');
+    });
+
+    record('fixed reading area reflows and inline styles survive replacement and disposal', () => {
+        fixture('fixed', 'bottom: 50px;', 'display: flex !important;');
+        const area = node('reader-content');
+        const oldBar = node('toolbar');
+        const reader = WereadReader.create(document);
+        check(reader.refresh().reason === 'toolbar-folded', 'fixed reading region should fold');
+        check(area.style.bottom === '0px' && bottom(area) === innerHeight, 'fixed region should fill viewport');
+        const newBar = oldBar.cloneNode(true);
+        newBar.style.setProperty('display', 'flex');
+        oldBar.parentNode.replaceChild(newBar, oldBar);
+        check(reader.refresh().reason === 'toolbar-folded', 'replaced toolbar should be discovered');
+        check(oldBar.style.display === 'flex' && oldBar.style.getPropertyPriority('display') === 'important',
+            'old detached toolbar should recover its prior style');
+        check(!shown(newBar), 'replacement should fold');
+        reader.dispose();
+        check(area.style.bottom === '50px', 'fixed region must restore its own inline bottom');
+        check(shown(newBar) && newBar.style.getPropertyPriority('display') === '', 'new toolbar style should survive');
+    });
+
+    record('unconfirmed layout and ambiguous toolbars preserve the website UI', () => {
+        fixture('fixed no-reflow');
+        let reader = WereadReader.create(document);
+        check(reader.refresh().reason === 'layout-unconfirmed', 'fixed height cannot be safely increased');
+        check(shown(node('toolbar')), 'unconfirmed layout must retain toolbar');
+        reader.dispose();
+        fixture('fixed', 'bottom: 50px;');
+        const cloned = node('toolbar').cloneNode(true);
+        node('layout').appendChild(cloned);
+        reader = WereadReader.create(document);
+        check(!reader.refresh().recognized, 'ambiguous bars must remain unrecognized');
+        check(shown(node('toolbar')) && shown(cloned), 'both native controls should remain');
+        reader.dispose();
+    });
+
+    record('real page controls respect DOM selection, edit focus and modal interactions', () => {
+        fixture();
+        let turns = 0;
+        node('next').onclick = () => { turns += 1; };
+        node('previous').onclick = () => { turns += 1; };
+        const reader = WereadReader.create(document);
+        reader.refresh();
+        check(reader.turnPage('next') && turns === 1, 'next control should fire once');
+        check(reader.turnPage('previous') && turns === 2, 'previous control should fire once');
+        const range = document.createRange();
+        range.selectNodeContents(node('reading-line'));
+        getSelection().addRange(range);
+        check(reader.hasOverlay(), 'text selection should pause page turns');
+        check(!reader.canTurnPage() && !reader.turnPage('next'), 'selected text must block page turns');
+        getSelection().removeAllRanges();
+        check(reader.canTurnPage(), 'page turns should recover after the selection closes');
+        const edit = document.createElement('textarea');
+        node('layout').appendChild(edit);
+        edit.focus();
+        check(reader.hasOverlay() && !reader.turnPage('next'), 'edit focus must block page turns');
+        edit.blur();
+        edit.remove();
+        const dialog = document.createElement('div');
+        dialog.setAttribute('role', 'dialog');
+        node('layout').appendChild(dialog);
+        check(reader.hasOverlay(), 'dialog should be detected from its layout');
+        check(!reader.turnPage('previous') && turns === 2, 'modal must block page turns');
+        dialog.remove();
+        check(reader.showToolbar(), 'more should display the toolbar');
+        check(!reader.canTurnPage() && !reader.turnPage('next'), 'more must block mapped page turns');
+        check(reader.hideToolbar(), 'closing more should restore reading');
+        check(reader.turnPage('next') && turns === 3, 'page turns should recover after interactions');
+        reader.dispose();
+    });
+
+    fixture();
+    const reader = WereadReader.create(document);
+    reader.refresh();
+    reader.showToolbar();
+    node('font').onclick = () => {
+        const dialog = document.createElement('div');
+        dialog.id = 'font-dialog';
+        dialog.setAttribute('role', 'dialog');
+        node('layout').appendChild(dialog);
+    };
+    node('font').click();
+
+    setTimeout(() => {
+        record('more toolbar stays visible through a tool dialog and folds on return to reading', () => {
+            reader.refresh();
+            check(shown(node('toolbar')), 'tool dialog must preserve original toolbar');
+            node('font-dialog').remove();
+            check(reader.refresh().reason === 'toolbar-folded', 'closing dialog should fold toolbar');
+            reader.dispose();
+            check(shown(node('toolbar')), 'dispose should show toolbar');
+        });
+        const report = document.createElement('pre');
+        report.id = 'test-results';
+        report.textContent = JSON.stringify(results);
+        document.body.appendChild(report);
+    }, 350);
+</script>
+</body>
+</html>

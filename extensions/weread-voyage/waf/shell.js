@@ -12,6 +12,7 @@
         var resume = document.getElementById('resume');
         var retry = document.getElementById('retry');
         var exit = document.getElementById('exit');
+        var dismiss = document.body;
         var created = false;
         var creating = false;
         var completedLoad = false;
@@ -31,6 +32,16 @@
             status.textContent = message;
         }
 
+        function showRetry(visible) {
+            // Explicit attributes also work in WebKit builds predating the
+            // reflected HTMLElement.hidden property.
+            if (visible) {
+                retry.removeAttribute('hidden');
+            } else {
+                retry.setAttribute('hidden', 'hidden');
+            }
+        }
+
         function clearWatchdog() {
             if (loadWatchdog !== null) {
                 window.clearTimeout(loadWatchdog);
@@ -43,7 +54,7 @@
             if (native.exit(kindle())) {
                 report('正在退出…');
             } else {
-                report('无法关闭窗口，请使用系统主页或救援退出。');
+                report('无法关闭窗口。请使用系统主页，或在 8 秒内短按电源键 3 次退出。');
             }
         }
 
@@ -113,13 +124,13 @@
             var api = chrome();
             if (!api || typeof api.createContentWindow !== 'function') {
                 report('此固件无法打开独立内容窗口。');
-                retry.hidden = false;
+                showRetry(true);
                 resume.disabled = true;
                 return;
             }
 
             creating = true;
-            retry.hidden = true;
+            showRetry(false);
             resume.disabled = true;
             report('正在打开微信读书…');
             try {
@@ -144,7 +155,7 @@
             } catch (error) {
                 clearWatchdog();
                 report('无法打开微信读书，请检查网络或退出重试。');
-                retry.hidden = created;
+                showRetry(!created);
             } finally {
                 creating = false;
             }
@@ -181,6 +192,20 @@
             more.addEventListener('click', revealContent, false);
             retry.addEventListener('click', open, false);
             exit.addEventListener('click', requestExit, false);
+            dismiss.addEventListener('click', function (event) {
+                var target = event.target;
+                while (target && target !== dismiss) {
+                    if (target.tagName && target.tagName.toLowerCase() === 'button') {
+                        return;
+                    }
+                    target = target.parentNode;
+                }
+                if (created) {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    revealContent();
+                }
+            }, false);
 
             window.addEventListener('unload', unload, false);
             if (window.Kindle && typeof window.Kindle.use === 'function') {

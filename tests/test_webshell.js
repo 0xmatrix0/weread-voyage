@@ -15,6 +15,8 @@ function element() {
         disabled: false,
         listeners: {},
         textContent: '',
+        setAttribute(name) { if (name === 'hidden') this.hidden = true; },
+        removeAttribute(name) { if (name === 'hidden') this.hidden = false; },
         addEventListener(name, listener) { this.listeners[name] = listener; },
         click() { if (!this.disabled) this.listeners.click(); }
     };
@@ -22,7 +24,7 @@ function element() {
 
 function session(options = {}) {
     const elements = {};
-    for (const id of ['status', 'mode-note', 'more', 'resume', 'retry', 'exit']) {
+    for (const id of ['status', 'mode-note', 'more', 'resume', 'retry', 'exit', 'menu-dismiss']) {
         elements[id] = element();
     }
     const calls = [];
@@ -59,7 +61,7 @@ function session(options = {}) {
         clearTimeout(id) { timers.delete(id); },
         addEventListener() {}
     };
-    const document = { getElementById: id => elements[id] };
+    const document = { body: elements['menu-dismiss'], getElementById: id => elements[id] };
     const shell = createShell(window, document, native);
     shell.bind();
     const runTimers = () => {
@@ -86,6 +88,14 @@ test('WAF launch creates one native content window for both input modes', () => 
     assert.match(s.elements['mode-note'].textContent, /映射翻页已暂停/);
     assert.equal(s.elements.more.disabled, false);
     s.elements.more.click();
+    assert.deepEqual(s.calls.at(-1), ['display', 'foreground']);
+    let consumed = false;
+    s.elements['menu-dismiss'].listeners.click({
+        target: { tagName: 'DIV' },
+        preventDefault() { consumed = true; },
+        stopPropagation() {}
+    });
+    assert.equal(consumed, true);
     assert.deepEqual(s.calls.at(-1), ['display', 'foreground']);
     s.elements.exit.click();
     assert.deepEqual(s.calls.at(-1), [

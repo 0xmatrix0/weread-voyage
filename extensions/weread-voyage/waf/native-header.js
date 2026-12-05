@@ -11,7 +11,7 @@
     }
 
     exit.addEventListener('click', function () {
-        report(native.exit(root.kindle) ? '正在退出…' : '请使用系统主页或救援退出');
+        report(native.exit(root.kindle) ? '正在退出…' : '8 秒内短按电源键 3 次退出');
     }, false);
 
     if (menu) {
