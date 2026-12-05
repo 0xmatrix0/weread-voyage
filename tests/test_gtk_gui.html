@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+    <meta charset="utf-8">
+    <title>页航 synthetic reader</title>
+    <style>
+        html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; }
+        body { font: 24px sans-serif; background: white; }
+        #reader-content { position: absolute; top: 0; left: 0; right: 0; }
+        #reader-content p { margin: 20px; }
+        #tools {
+            position: absolute; left: 0; right: 0; bottom: 0;
+            height: 60px; background: #dddddd; white-space: nowrap;
+        }
+        #tools > div { display: inline-block; width: 20%; text-align: center; line-height: 60px; }
+        #fixture-dialog {
+            position: absolute; top: 100px; left: 100px; right: 100px; bottom: 100px;
+            background: #eeeeee; z-index: 10; padding: 20px;
+        }
+    </style>
+</head>
+<body>
+    <div id="reader-content" style="bottom: 60px"><p>合成测试书页内容</p></div>
+    <div id="tools"><div><span>书架</span></div><div><span>目录</span></div><div><span>字体</span></div><div><span>上一页</span></div><div><span>下一页</span></div></div>
+    <script>
+        (function () {
+            var sequence = 0;
+            var toolbar = document.getElementById('tools');
+            function record(name) {
+                var request = new XMLHttpRequest();
+                request.open('GET', '/event?name=' + encodeURIComponent(name) +
+                    '&sequence=' + (++sequence), true);
+                request.send(null);
+            }
+            function size() { record('viewport-' + innerWidth + 'x' + innerHeight); }
+            function absorb(event) {
+                if (!toolbar.contains(event.target)) {
+                    // A real reader commonly owns every touch of its page.
+                    record('page-' + event.type);
+                    event.preventDefault();
+                    event.stopPropagation();
+                }
+            }
+            document.addEventListener('mousedown', absorb, true);
+            document.addEventListener('mouseup', absorb, true);
+            document.addEventListener('click', absorb, true);
+            var actions = ['bookshelf', 'contents', 'font', 'previous', 'next'];
+            for (var i = 0; i < actions.length; i++) {
+                (function (element, action) {
+                    element.addEventListener('click', function () {
+                        record('control-' + action);
+                        if (action === 'font') {
+                            var modal = document.createElement('div');
+                            modal.id = 'fixture-dialog';
+                            modal.setAttribute('role', 'dialog');
+                            modal.textContent = '合成字体设置';
+                            document.body.appendChild(modal);
+                        }
+                    });
+                })(toolbar.children[i], actions[i]);
+            }
+            window.addEventListener('resize', size, false);
+            window.addEventListener('load', function () {
+                size();
+                record('ready');
+            }, false);
+        })();
+    </script>
+</body>
+</html>

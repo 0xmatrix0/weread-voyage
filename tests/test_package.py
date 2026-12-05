@@ -79,6 +79,10 @@ class PackageTests(unittest.TestCase):
 
     def test_reproducible_install_archive(self):
         self.write("diagnostics.log", "runtime diagnostics")
+        self.write("exit.request", "")
+        self.write("uninstall.request", "")
+        self.write("last-launch.txt", "backend=gtk\n")
+        self.write("pagepress.mode", "native\n")
         self.write("waf/.DS_Store", "system metadata")
         self.write("waf/tests/test.html", "development fixture")
         self.write("native/weread-host.o", "object file")
