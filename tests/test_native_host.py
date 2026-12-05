@@ -1,5 +1,6 @@
 import os
 import shutil
+import sqlite3
 import struct
 import subprocess
 import tempfile
@@ -19,13 +20,36 @@ class NativeHostTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             executable = Path(directory) / "host-tests"
             command = [
-                compiler, "-std=gnu99", "-Wall", "-Wextra", "-Werror",
+                compiler, "-std=gnu99", "-Wall", "-Wextra", "-Werror", "-pthread",
                 str(ROOT / "tests" / "test_native_host.c"), "-o", str(executable),
             ]
             if os.uname().sysname == "Linux":
                 command.append("-ldl")
             subprocess.run(command, check=True)
-            subprocess.run([str(executable), str(APP)], check=True)
+            db_dir = Path(directory)
+            valid = db_dir / "valid.db"
+            empty = db_dir / "empty.db"
+            malformed = db_dir / "malformed.db"
+            corrupt = db_dir / "corrupt.db"
+            for path in (valid, empty):
+                with sqlite3.connect(path) as database:
+                    database.execute("CREATE TABLE invalid_issuer(id INTEGER, standAlone INTEGER, issuerId BLOB)")
+                    database.execute("CREATE TABLE invalid_cert(id INTEGER, certId BLOB)")
+                    if path == valid:
+                        database.execute("INSERT INTO invalid_issuer VALUES(1, 0, ?)", (b"issuer",))
+                        database.execute("INSERT INTO invalid_cert VALUES(1, ?)", (b"cert",))
+            with sqlite3.connect(malformed) as database:
+                database.execute("CREATE TABLE invalid_issuer(wrong INTEGER)")
+                database.execute("CREATE TABLE invalid_cert(wrong INTEGER)")
+                database.execute("INSERT INTO invalid_issuer VALUES(1)")
+                database.execute("INSERT INTO invalid_cert VALUES(1)")
+            corrupt.write_bytes(b"SQLite format 3\0" + bytes(512))
+            original_db = valid.read_bytes()
+            subprocess.run(
+                [str(executable), str(APP), str(valid), str(empty), str(malformed), str(corrupt)],
+                check=True,
+            )
+            self.assertEqual(valid.read_bytes(), original_db)
 
     def test_packaged_host_arm_abi(self):
         executable = APP / "native" / "weread-host"

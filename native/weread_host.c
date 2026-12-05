@@ -10,6 +10,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -29,6 +30,7 @@
 #define MENU_HEIGHT 76
 #define MAX_SCRIPT_BYTES (256 * 1024)
 #define LOAD_TIMEOUT_US (INT64_C(60) * 1000 * 1000)
+#define EXIT_TLS_UNAVAILABLE 3
 #define EXIT_COMPAT_WINDOW 75
 
 /* GTK2 and GLib's stable, public C ABI; widgets are opaque except for the
@@ -62,6 +64,7 @@ enum {
     GDK_BUTTON_RELEASE_MASK = 1 << 9,
     GDK_PAGE_UP = 0xff55,
     GDK_PAGE_DOWN = 0xff56,
+    WEBKIT_LOAD_FIRST_VISUALLY_NON_EMPTY_LAYOUT = 3,
     WEBKIT_NETWORK_ERROR_CANCELLED = 302,
     WEBKIT_POLICY_ERROR_FRAME_LOAD_INTERRUPTED_BY_POLICY_CHANGE = 102
 };
@@ -120,6 +123,7 @@ enum {
     F(UInt, webkit_network_error_quark, (void)) \
     F(UInt, webkit_policy_error_quark, (void)) \
     F(const char *, webkit_web_view_get_uri, (Widget *)) \
+    F(int, webkit_web_view_get_load_status, (Widget *)) \
     F(void *, webkit_web_view_get_main_frame, (Widget *)) \
     F(void *, webkit_web_view_get_settings, (Widget *)) \
     F(void, webkit_web_view_execute_script, (Widget *, const char *)) \
@@ -136,6 +140,7 @@ enum {
     F(const char *, webkit_network_request_get_uri, (void *)) \
     F(void, webkit_network_request_set_uri, (void *, const char *)) \
     F(void *, webkit_get_default_session, (void)) \
+    F(void, soup_session_abort, (void *)) \
     F(Type, soup_cookie_jar_get_type, (void)) \
     F(void *, soup_cookie_jar_text_new, (const char *, Bool)) \
     F(void, soup_session_remove_feature_by_type, (void *, Type)) \
@@ -226,6 +231,7 @@ static bool configure_session(Object *session)
             return false;
         }
     }
+    set_flag(session, "allow-tls-fallback", 0);
     api.g_object_set(session, "ssl-strict", 1, NULL);
     Bool strict = 0;
     api.g_object_get(session, "ssl-strict", &strict, NULL);
@@ -243,21 +249,219 @@ static void configure_view(Widget *view)
     set_flag(settings, "javascript-can-open-windows-automatically", 0);
     set_flag(settings, "enable-default-context-menu", 0);
     set_flag(settings, "enable-private-browsing", 0);
+    /* Kindle Voyage's browser/config.xml on stock 5.13.6. */
     if (has_property(settings, "user-agent")) {
-        char *user_agent = NULL;
-        api.g_object_get(settings, "user-agent", &user_agent, NULL);
-        if (user_agent && !strstr(user_agent, "Kindle")) {
-            const char suffix[] = " Kindle/3.0+";
-            char *kindle_agent = malloc(strlen(user_agent) + sizeof(suffix));
-            if (kindle_agent) {
-                strcpy(kindle_agent, user_agent);
-                strcat(kindle_agent, suffix);
-                api.g_object_set(settings, "user-agent", kindle_agent, NULL);
-                free(kindle_agent);
-            }
-        }
-        api.g_free(user_agent);
+        static const char user_agent[] =
+            "Mozilla/5.0 (X11; U; Linux armv7l like Android; en-us) "
+            "AppleWebKit/531.2+ (KHTML, like Gecko) Version/5.0 Safari/533.2+ Kindle/3.0+";
+        api.g_object_set(settings, "user-agent", user_agent, NULL);
     }
+}
+
+/* Lab126's published libsoup SSL integration adds a required revocation
+ * callback to its normal certificate validation. Use that platform's own
+ * Certman library and system database. Generic WebKitGTK/libsoup builds do
+ * not have this extension and keep their ordinary system trust validation. */
+typedef Bool (*RevocationHandler)(void *, int, void *, int, Bool);
+static struct {
+    void (*add_handler)(Object *, RevocationHandler);
+    void *(*lipc_open)(void);
+    void (*lipc_close)(void *);
+    int (*init)(void *, const char *);
+    int (*check)(void *, int, void *, int, Bool);
+    void (*deinit)(void);
+    int (*sqlite_open)(const char *, void **, int, const char *);
+    int (*sqlite_prepare)(void *, const char *, int, void **, const char **);
+    int (*sqlite_step)(void *);
+    const unsigned char *(*sqlite_column_text)(void *, int);
+    int (*sqlite_finalize)(void *);
+    int (*sqlite_close)(void *);
+    void *lipc;
+    bool initialized;
+} stock_revocation;
+static pthread_mutex_t revocation_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static const char stock_revocation_path[] = "/var/local/certman/revoked.db";
+
+enum {
+    SQLITE_OK = 0,
+    SQLITE_OPEN_READONLY = 1,
+    SQLITE_ROW = 100,
+    SQLITE_DONE = 101
+};
+
+static bool stock_revocation_database_available(const char *path)
+{
+    static const char signature[] = "SQLite format 3";
+    int fd = open(path, O_RDONLY | O_NONBLOCK);
+    if (fd < 0) return false;
+    struct stat info;
+    char header[sizeof(signature)];
+    bool ok = fstat(fd, &info) == 0 && S_ISREG(info.st_mode) &&
+              read(fd, header, sizeof(header)) == (ssize_t)sizeof(header) &&
+              !memcmp(header, signature, sizeof(header));
+    close(fd);
+    return ok;
+}
+
+static bool load_sqlite_api(void *library)
+{
+    stock_revocation.sqlite_open = (__typeof__(stock_revocation.sqlite_open))
+        dlsym(library, "sqlite3_open_v2");
+    stock_revocation.sqlite_prepare = (__typeof__(stock_revocation.sqlite_prepare))
+        dlsym(library, "sqlite3_prepare_v2");
+    stock_revocation.sqlite_step = (__typeof__(stock_revocation.sqlite_step))
+        dlsym(library, "sqlite3_step");
+    stock_revocation.sqlite_column_text = (__typeof__(stock_revocation.sqlite_column_text))
+        dlsym(library, "sqlite3_column_text");
+    stock_revocation.sqlite_finalize = (__typeof__(stock_revocation.sqlite_finalize))
+        dlsym(library, "sqlite3_finalize");
+    stock_revocation.sqlite_close = (__typeof__(stock_revocation.sqlite_close))
+        dlsym(library, "sqlite3_close");
+    return stock_revocation.sqlite_open && stock_revocation.sqlite_prepare &&
+           stock_revocation.sqlite_step && stock_revocation.sqlite_column_text &&
+           stock_revocation.sqlite_finalize && stock_revocation.sqlite_close;
+}
+
+/* Certman can report "not revoked" even when its database is corrupt.
+ * Verify the real, existing stock database once before CertmanInit, using
+ * SQLite's read-only API and the same schema the stock validator queries. */
+static bool validate_revocation_database(const char *path)
+{
+    if (!stock_revocation_database_available(path)) return false;
+    void *db = NULL;
+    int result = stock_revocation.sqlite_open(path, &db, SQLITE_OPEN_READONLY, NULL);
+    if (result != SQLITE_OK) {
+        if (db) stock_revocation.sqlite_close(db);
+        return false;
+    }
+    void *statement = NULL;
+    bool valid = stock_revocation.sqlite_prepare(db, "PRAGMA quick_check", -1,
+                                                   &statement, NULL) == SQLITE_OK &&
+                 stock_revocation.sqlite_step(statement) == SQLITE_ROW;
+    if (valid) {
+        const unsigned char *text = stock_revocation.sqlite_column_text(statement, 0);
+        valid = text && !strcmp((const char *)text, "ok") &&
+                stock_revocation.sqlite_step(statement) == SQLITE_DONE;
+    }
+    if (statement) stock_revocation.sqlite_finalize(statement);
+    const char *const queries[] = {
+        "SELECT id, standAlone, issuerId FROM invalid_issuer LIMIT 1",
+        "SELECT id, certId FROM invalid_cert LIMIT 1"
+    };
+    for (size_t i = 0; valid && i < sizeof(queries) / sizeof(queries[0]); ++i) {
+        statement = NULL;
+        valid = stock_revocation.sqlite_prepare(db, queries[i], -1, &statement, NULL) == SQLITE_OK &&
+                stock_revocation.sqlite_step(statement) == SQLITE_ROW;
+        if (statement) stock_revocation.sqlite_finalize(statement);
+    }
+    if (stock_revocation.sqlite_close(db) != SQLITE_OK) valid = false;
+    return valid;
+}
+
+static bool load_stock_revocation_support(void)
+{
+    stock_revocation.add_handler = (__typeof__(stock_revocation.add_handler))
+        dlsym(RTLD_DEFAULT, "soup_session_add_certificate_handler");
+    if (!stock_revocation.add_handler) return true;
+    void *lipc = dlopen("liblipc.so.1", RTLD_NOW | RTLD_GLOBAL);
+    void *certman = dlopen("libcertman.so.1", RTLD_NOW | RTLD_GLOBAL);
+    void *sqlite = dlopen("libsqlite3.so.0", RTLD_NOW | RTLD_GLOBAL);
+    if (!lipc || !certman || !sqlite || !load_sqlite_api(sqlite)) return false;
+    stock_revocation.lipc_open = (__typeof__(stock_revocation.lipc_open))
+        dlsym(lipc, "LipcOpenNoName");
+    stock_revocation.lipc_close = (__typeof__(stock_revocation.lipc_close))
+        dlsym(lipc, "LipcClose");
+    stock_revocation.init = (__typeof__(stock_revocation.init)) dlsym(certman, "CertmanInit");
+    stock_revocation.check = (__typeof__(stock_revocation.check))
+        dlsym(certman, "CertmanCheckCertValidity");
+    stock_revocation.deinit = (__typeof__(stock_revocation.deinit))
+        dlsym(certman, "CertmanDeinit");
+    return stock_revocation.lipc_open && stock_revocation.lipc_close &&
+           stock_revocation.init && stock_revocation.check && stock_revocation.deinit &&
+           stock_revocation_database_available(stock_revocation_path);
+}
+
+static Bool stock_certificate_revoked(void *issuer, int issuer_size, void *certificate,
+                                       int certificate_size, Bool is_server)
+{
+    if (!issuer || issuer_size <= 0 || !certificate || certificate_size <= 0)
+        return 1;
+    pthread_mutex_lock(&revocation_lock);
+    /* Stock Certman returns 0 for a valid cached certificate, 1 for a
+     * certificate not revoked by the database, 2 for revoked, and 3 for
+     * errors. A callback TRUE means the connection must be rejected. */
+    bool reject = true;
+    if (stock_revocation.initialized) {
+        int status = stock_revocation.check(issuer, issuer_size, certificate,
+                                             certificate_size, is_server);
+        reject = status != 0 && status != 1;
+    }
+    pthread_mutex_unlock(&revocation_lock);
+    return reject;
+}
+
+static void cleanup_stock_revocation(void)
+{
+    pthread_mutex_lock(&revocation_lock);
+    if (stock_revocation.initialized) {
+        stock_revocation.initialized = false;
+        stock_revocation.deinit();
+    }
+    if (stock_revocation.lipc) {
+        stock_revocation.lipc_close(stock_revocation.lipc);
+        stock_revocation.lipc = NULL;
+    }
+    pthread_mutex_unlock(&revocation_lock);
+}
+
+static char *private_revocation_cache(const char *cookie_file)
+{
+    const char *separator = strrchr(cookie_file, '/');
+    const char suffix[] = "/certman";
+    if (!separator || separator == cookie_file) return NULL;
+    size_t parent_length = (size_t)(separator - cookie_file);
+    char *path = malloc(parent_length + sizeof(suffix));
+    if (!path) return NULL;
+    memcpy(path, cookie_file, parent_length);
+    memcpy(path + parent_length, suffix, sizeof(suffix));
+    if (mkdir(path, 0700) != 0 && errno != EEXIST) {
+        free(path);
+        return NULL;
+    }
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_DIRECTORY);
+    struct stat info;
+    bool ok = fd >= 0 && fstat(fd, &info) == 0 && S_ISDIR(info.st_mode) &&
+              info.st_uid == geteuid() && fchmod(fd, 0700) == 0;
+    if (fd >= 0) close(fd);
+    if (!ok) {
+        free(path);
+        return NULL;
+    }
+    return path;
+}
+
+static bool start_stock_revocation(Object *session, const char *cookie_file)
+{
+    if (!stock_revocation.add_handler) return true;
+    if (!validate_revocation_database(stock_revocation_path)) return false;
+    char *cache = private_revocation_cache(cookie_file);
+    if (!cache) return false;
+    stock_revocation.lipc = stock_revocation.lipc_open();
+    bool initialized = stock_revocation.lipc &&
+                       stock_revocation.init(stock_revocation.lipc, cache) != 0;
+    free(cache);
+    if (!initialized) {
+        cleanup_stock_revocation();
+        return false;
+    }
+    stock_revocation.initialized = true;
+    if (atexit(cleanup_stock_revocation) != 0) {
+        cleanup_stock_revocation();
+        return false;
+    }
+    stock_revocation.add_handler(session, stock_certificate_revoked);
+    return true;
 }
 
 static bool secure_cookie_file(const char *path)
@@ -377,6 +581,8 @@ typedef struct {
     bool loaded;
     bool load_failed;
     bool request_started;
+    bool committed;
+    bool adapter_injected;
     bool error_visible;
     bool compat_requested;
     int64_t load_deadline;
@@ -467,9 +673,8 @@ static void perform_action(App *app, unsigned int action)
 /* Poll only local UI state using fixed code. It cannot invoke anything native.
  * A positive result is used exclusively to enable the user-configured PagePress
  * adapter while the native window is still focused and the menu is closed. */
-static bool evaluate_boolean(App *app, const char *script)
+static bool evaluate_main_boolean(App *app, const char *script)
 {
-    if (!official_document(app)) return false;
     void *context = api.webkit_web_frame_get_global_context(
         api.webkit_web_view_get_main_frame(app->view));
     if (!context) return false;
@@ -480,6 +685,11 @@ static bool evaluate_boolean(App *app, const char *script)
     api.JSStringRelease(source);
     return !exception && value && api.JSValueIsBoolean(context, value) &&
            api.JSValueToBoolean(context, value);
+}
+
+static bool evaluate_boolean(App *app, const char *script)
+{
+    return official_document(app) && evaluate_main_boolean(app, script);
 }
 
 static bool reader_can_turn(App *app)
@@ -583,6 +793,8 @@ static void show_load_error(App *app, const char *diagnostic)
     app->error_visible = true;
     app->loaded = false;
     app->load_failed = true;
+    app->committed = false;
+    app->adapter_injected = false;
     app->load_deadline = 0;
     hide_menu(app);
     suspend_fsr(app);
@@ -599,6 +811,8 @@ static void start_site_load(App *app)
     app->error_visible = false;
     app->loaded = false;
     app->load_failed = false;
+    app->committed = false;
+    app->adapter_injected = false;
     app->request_started = true;
     app->load_deadline = api.g_get_monotonic_time() + LOAD_TIMEOUT_US;
     api.gtk_widget_hide(app->error_panel);
@@ -792,6 +1006,41 @@ static void on_resource(Widget *view, void *frame, void *resource,
         api.webkit_network_request_set_uri(request, "about:blank");
 }
 
+static bool main_document_https(App *app)
+{
+    return is_https(api.webkit_web_view_get_uri(app->view)) &&
+           is_https(api.webkit_web_frame_get_uri(
+               api.webkit_web_view_get_main_frame(app->view)));
+}
+
+/* A usable main document can be ready before all subresources finish.
+ * Some first-party scripts maintain long-lived requests, so the watchdog
+ * must stop as soon as the actual HTTPS document is available. */
+static void accept_ready_document(App *app, bool finished)
+{
+    static const char ready_script[] =
+        "(function(){return !!document.body&&(document.readyState==='interactive'||"
+        "document.readyState==='complete');})();";
+    if (!app->request_started || !app->committed || app->error_visible ||
+        app->load_failed || !main_document_https(app)) return;
+    if (!app->loaded && !finished &&
+        api.webkit_web_view_get_load_status(app->view) !=
+        WEBKIT_LOAD_FIRST_VISUALLY_NON_EMPTY_LAYOUT &&
+        !evaluate_main_boolean(app, ready_script)) return;
+
+    if (!app->loaded) {
+        app->loaded = true;
+        app->load_deadline = 0;
+        log_event(app, "load main-document-ready");
+    }
+    if (!app->adapter_injected && official_document(app)) {
+        app->adapter_injected = true;
+        api.webkit_web_view_execute_script(app->view, app->adapter_source);
+        poll_reader(app);
+        set_actions(app);
+    }
+}
+
 static void on_load_start(Widget *view, void *frame, void *data)
 {
     (void)view;
@@ -800,10 +1049,22 @@ static void on_load_start(Widget *view, void *frame, void *data)
     hide_menu(app);
     app->loaded = false;
     app->load_failed = false;
+    app->committed = false;
+    app->adapter_injected = false;
     if (!app->load_deadline)
         app->load_deadline = api.g_get_monotonic_time() + LOAD_TIMEOUT_US;
     suspend_fsr(app);
     set_actions(app);
+}
+
+static void on_load_commit(Widget *view, void *frame, void *data)
+{
+    (void)view;
+    App *app = data;
+    if (!main_frame(app, frame) || !app->request_started || app->error_visible) return;
+    app->committed = true;
+    log_event(app, "load main-document-committed");
+    accept_ready_document(app, false);
 }
 
 static bool is_cancelled_load(const GError *error)
@@ -828,21 +1089,15 @@ static Bool on_load_error(Widget *view, void *frame, const char *uri, GError *er
 
 static void on_load_finish(Widget *view, void *frame, void *data)
 {
+    (void)view;
     App *app = data;
     if (!main_frame(app, frame) || !app->request_started || app->error_visible) return;
-    if (app->load_failed || !is_https(api.webkit_web_view_get_uri(view)) ||
-        !is_https(api.webkit_web_frame_get_uri(frame))) {
+    if (app->load_failed || !main_document_https(app)) {
         show_load_error(app, "load main-document-unavailable");
         return;
     }
-    app->loaded = true;
-    app->load_deadline = 0;
-    log_event(app, "load main-document-finished");
-    if (official_document(app)) {
-        api.webkit_web_view_execute_script(view, app->adapter_source);
-        poll_reader(app);
-    }
-    set_actions(app);
+    app->committed = true;
+    accept_ready_document(app, true);
 }
 
 static char *app_path(const char *app_dir, const char *suffix)
@@ -928,6 +1183,8 @@ static Bool poll_signals(void *data)
         api.gtk_main_quit();
         return 0;
     }
+    if (app->load_deadline && app->committed)
+        accept_ready_document(app, false);
     if (app->load_deadline && api.g_get_monotonic_time() >= app->load_deadline)
         show_load_error(app, "load main-document-timeout");
     if (power_changed) {
@@ -1039,7 +1296,7 @@ static bool build_window(App *app)
     CONNECT(app->view, "create-web-view", on_create_window, app);
     CONNECT(app->view, "resource-request-starting", on_resource, app);
     CONNECT(app->view, "load-started", on_load_start, app);
-    CONNECT(app->view, "load-committed", on_load_start, app);
+    CONNECT(app->view, "load-committed", on_load_commit, app);
     CONNECT(app->view, "load-error", on_load_error, app);
     CONNECT(app->view, "load-finished", on_load_finish, app);
     CONNECT(app->window, "map-event", on_map, app);
@@ -1115,10 +1372,17 @@ int main(int argc, char **argv)
     if (!app.view || !validate_webkit_signals()) return 1;
     configure_view(app.view);
     Object *session = api.webkit_get_default_session();
-    if (!session || !configure_session(session)) return 1;
+    if (!session || !configure_session(session) || !load_stock_revocation_support()) {
+        fprintf(stderr, "weread-host: system TLS validation unavailable\n");
+        return EXIT_TLS_UNAVAILABLE;
+    }
     if (app.options.probe) {
         api.gtk_widget_destroy(app.view);
         return 0;
+    }
+    if (!start_stock_revocation(session, app.options.cookie_file)) {
+        fprintf(stderr, "weread-host: system certificate validation unavailable\n");
+        return EXIT_TLS_UNAVAILABLE;
     }
     if (!install_cookie_jar(session, app.options.cookie_file)) return 1;
     app.diagnostics_marker = app_path(app.options.app_dir, "/diagnostics.enable");
@@ -1146,6 +1410,8 @@ int main(int argc, char **argv)
     app.fsr = NULL;
     api.gtk_widget_destroy(app.menu);
     api.gtk_widget_destroy(app.window);
+    api.soup_session_abort(session);
+    cleanup_stock_revocation();
     if (app.ready) unlink(app.options.ready_file);
     free(app.adapter_source);
     free(app.diagnostics_marker);

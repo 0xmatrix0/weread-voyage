@@ -38,6 +38,8 @@ static const char *executed_script;
 static const char *expected_load;
 static int navigation_reason;
 static bool reading;
+static bool document_ready;
+static int view_load_status;
 static bool menu_availability[3];
 static int test_widgets[6];
 static bool menu_sensitivity[3];
@@ -59,6 +61,11 @@ static const char *get_view_uri(Widget *view)
 {
     (void)view;
     return view_uri;
+}
+static int get_load_status(Widget *view)
+{
+    (void)view;
+    return view_load_status;
 }
 static const char *get_frame_uri(void *frame)
 {
@@ -125,6 +132,7 @@ static bool js_to_boolean(void *context, void *value)
 {
     (void)context;
     const char *script = value;
+    if (strstr(script, "document.readyState")) return document_ready;
     if (strstr(script, "canBookshelf")) return menu_availability[0];
     if (strstr(script, "canContents")) return menu_availability[1];
     if (!strstr(script, "canPageTurn")) return menu_availability[2];
@@ -177,6 +185,7 @@ static void configure_stubs(void)
     api.webkit_web_view_get_main_frame = get_main_frame;
     api.webkit_network_request_get_uri = get_request_uri;
     api.webkit_web_view_get_uri = get_view_uri;
+    api.webkit_web_view_get_load_status = get_load_status;
     api.webkit_web_frame_get_uri = get_frame_uri;
     api.webkit_web_policy_decision_use = decision_use;
     api.webkit_web_policy_decision_ignore = decision_ignore;
@@ -398,6 +407,87 @@ static void test_document_failure(void)
     assert(app.compat_requested && quits == 1 && EXIT_COMPAT_WINDOW == 75);
 }
 
+static void test_document_ready_before_finish(void)
+{
+    App app = {0};
+    app.view = &main_frame_value;
+    app.error_panel = &test_widgets[3];
+    app.error_retry = &test_widgets[4];
+    app.error_compat = &test_widgets[5];
+    app.adapter_source = "reader adapter";
+    for (size_t i = 0; i < 3; ++i) app.actions[i] = &test_widgets[i];
+    view_uri = frame_uri = SITE_URL;
+    expected_load = SITE_URL;
+    evaluations = 0;
+    document_ready = false;
+    view_load_status = 1; /* WebKit LoadCommitted. */
+    start_site_load(&app);
+    on_load_start(app.view, &main_frame_value, &app);
+    on_load_commit(app.view, &main_frame_value, &app);
+    assert(app.committed && !app.loaded && app.load_deadline && evaluations == 0);
+    document_ready = true;
+    assert(poll_signals(&app));
+    assert(app.loaded && app.adapter_injected && !app.load_deadline && evaluations == 1);
+    on_load_finish(app.view, &main_frame_value, &app);
+    assert(evaluations == 1);
+
+    start_site_load(&app);
+    document_ready = false;
+    view_load_status = WEBKIT_LOAD_FIRST_VISUALLY_NON_EMPTY_LAYOUT;
+    on_load_commit(app.view, &main_frame_value, &app);
+    assert(app.loaded && app.adapter_injected && !app.load_deadline && evaluations == 2);
+
+    start_site_load(&app);
+    view_uri = frame_uri = "https://example.org/";
+    on_load_commit(app.view, &main_frame_value, &app);
+    assert(app.loaded && !app.adapter_injected && !app.load_deadline && evaluations == 2);
+
+    start_site_load(&app);
+    view_uri = frame_uri = SITE_URL;
+    view_load_status = 1;
+    on_load_commit(app.view, &main_frame_value, &app);
+    now_us = app.load_deadline;
+    assert(poll_signals(&app));
+    assert(app.error_visible && !app.load_deadline && evaluations == 2);
+}
+
+static int certman_status;
+static int check_certificate(void *issuer, int issuer_size, void *cert,
+                             int cert_size, Bool is_server)
+{
+    assert(issuer && issuer_size == 1 && cert && cert_size == 1 && is_server);
+    return certman_status;
+}
+
+static void test_revocation(const char *valid, const char *empty,
+                            const char *malformed, const char *corrupt)
+{
+#ifdef __APPLE__
+    void *sqlite = dlopen("/usr/lib/libsqlite3.dylib", RTLD_NOW);
+#else
+    void *sqlite = dlopen("libsqlite3.so.0", RTLD_NOW);
+#endif
+    assert(sqlite && load_sqlite_api(sqlite));
+    assert(validate_revocation_database(valid));
+    assert(!validate_revocation_database(empty));
+    assert(!validate_revocation_database(malformed));
+    assert(!validate_revocation_database(corrupt));
+    assert(!validate_revocation_database("/nonexistent/weread-db"));
+    dlclose(sqlite);
+
+    char value = 1;
+    stock_revocation.check = check_certificate;
+    for (int status = -1; status <= 4; ++status) {
+        stock_revocation.initialized = true;
+        certman_status = status;
+        assert(stock_certificate_revoked(&value, 1, &value, 1, 1) ==
+               (status != 0 && status != 1));
+    }
+    assert(stock_certificate_revoked(&value, 0, &value, 1, 1));
+    stock_revocation.initialized = false;
+    assert(stock_certificate_revoked(&value, 1, &value, 1, 1));
+}
+
 static void test_files(const char *app_dir)
 {
     char *source = read_adapter(app_dir);
@@ -414,7 +504,16 @@ static void test_files(const char *app_dir)
     char *ready = app_path(directory, "/ready");
     assert(cookie && alias && ready);
     assert(secure_cookie_file(cookie));
+    char *cache = private_revocation_cache(cookie);
+    assert(cache);
     struct stat info;
+    assert(stat(cache, &info) == 0 && S_ISDIR(info.st_mode) &&
+           (info.st_mode & 0777) == 0700);
+    assert(rmdir(cache) == 0);
+    assert(symlink(directory, cache) == 0);
+    assert(!private_revocation_cache(cookie));
+    assert(unlink(cache) == 0);
+    free(cache);
     assert(stat(cookie, &info) == 0 && (info.st_mode & 0777) == 0600);
     assert(symlink(cookie, alias) == 0);
     assert(!secure_cookie_file(alias));
@@ -460,7 +559,7 @@ static void test_options(void)
 
 int main(int argc, char **argv)
 {
-    assert(argc == 2);
+    assert(argc == 6);
     configure_stubs();
     test_origins();
     test_navigation();
@@ -469,6 +568,8 @@ int main(int argc, char **argv)
     test_mapped_key_ownership();
     test_menu_availability();
     test_document_failure();
+    test_document_ready_before_finish();
+    test_revocation(argv[2], argv[3], argv[4], argv[5]);
     test_files(argv[1]);
     test_options();
     return 0;
