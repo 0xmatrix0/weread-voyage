@@ -21,6 +21,7 @@
 #include <time.h>
 #include <unistd.h>
 #include "fsr_input.h"
+#include "resource_diagnostics.h"
 
 #define SITE_URL "https://ink.weread.qq.com/"
 #define INK_HOST "ink.weread.qq.com"
@@ -29,6 +30,10 @@
 #define APP_TITLE_WT_OFF APP_TITLE "_WT:false_WTPB:false_WTNB:false"
 #define APP_TITLE_WT_ON APP_TITLE "_WT:true_WTPB:true_WTNB:true"
 #define MENU_HEIGHT 64
+#define HANDLE_WIDTH 132
+#define HANDLE_HEIGHT 56
+#define HOTSPOT_HOLD_MS 450
+#define HOTSPOT_DRAG_PIXELS 18
 #define ERROR_BUTTON_HEIGHT 76
 #define MAX_SCRIPT_BYTES (256 * 1024)
 #define LOAD_TIMEOUT_US (INT64_C(60) * 1000 * 1000)
@@ -58,10 +63,29 @@ typedef struct {
     unsigned int state;
     unsigned int keyval;
 } KeyEvent;
+typedef struct {
+    int type;
+    void *window;
+    signed char send_event;
+    uint32_t time;
+    double x, y;
+} PointerEvent;
+typedef struct {
+    PointerEvent pointer;
+    double *axes;
+    unsigned int state;
+    unsigned int button;
+} ButtonEvent;
+typedef struct {
+    int x, y, width, height;
+} Allocation;
 
 enum {
     GTK_WINDOW_TOPLEVEL = 0,
     GTK_RELIEF_NONE = 2,
+    GDK_BUTTON_PRESS = 4,
+    GDK_BUTTON_RELEASE = 7,
+    GDK_POINTER_MOTION_MASK = 1 << 2,
     GDK_BUTTON_PRESS_MASK = 1 << 8,
     GDK_BUTTON_RELEASE_MASK = 1 << 9,
     GDK_PAGE_UP = 0xff55,
@@ -90,11 +114,10 @@ enum {
     F(void, gtk_box_pack_start, (Widget *, Widget *, Bool, Bool, UInt)) \
     F(Widget *, gtk_button_new_with_label, (const char *)) \
     F(void, gtk_button_set_relief, (Widget *, int)) \
-    F(Widget *, gtk_notebook_new, (void)) \
-    F(void, gtk_notebook_set_show_tabs, (Widget *, Bool)) \
-    F(void, gtk_notebook_set_show_border, (Widget *, Bool)) \
-    F(int, gtk_notebook_append_page, (Widget *, Widget *, Widget *)) \
-    F(void, gtk_notebook_set_current_page, (Widget *, int)) \
+    F(Widget *, gtk_layout_new, (void *, void *)) \
+    F(void, gtk_layout_put, (Widget *, Widget *, int, int)) \
+    F(void, gtk_layout_move, (Widget *, Widget *, int, int)) \
+    F(void, gtk_layout_set_size, (Widget *, UInt, UInt)) \
     F(Widget *, gtk_event_box_new, (void)) \
     F(void, gtk_event_box_set_visible_window, (Widget *, Bool)) \
     F(void, gtk_event_box_set_above_child, (Widget *, Bool)) \
@@ -106,17 +129,26 @@ enum {
     F(void, gtk_widget_hide, (Widget *)) \
     F(void, gtk_widget_destroy, (Widget *)) \
     F(void, gtk_widget_grab_focus, (Widget *)) \
+    F(void *, gtk_widget_get_window, (Widget *)) \
+    F(Bool, gtk_widget_event, (Widget *, Event *)) \
+    F(void, gdk_window_raise, (void *)) \
+    F(int, gdk_window_get_origin, (void *, int *, int *)) \
+    F(Bool, gdk_event_get_root_coords, (Event *, double *, double *)) \
+    F(Event *, gdk_event_copy, (Event *)) \
+    F(void, gdk_event_free, (Event *)) \
     F(void *, gdk_screen_get_default, (void)) \
     F(int, gdk_screen_get_width, (void *)) \
     F(int, gdk_screen_get_height, (void *)) \
     F(unsigned long, g_signal_connect_data, (void *, const char *, Callback, void *, void *, int)) \
     F(UInt, g_timeout_add, (UInt, Bool (*)(void *), void *)) \
+    F(Bool, g_source_remove, (UInt)) \
     F(int64_t, g_get_monotonic_time, (void)) \
     F(void *, g_object_class_find_property, (void *, const char *)) \
     F(UInt, g_signal_lookup, (const char *, Type)) \
     F(Type, webkit_web_view_get_type, (void)) \
     F(void, g_object_set, (void *, const char *, ...)) \
     F(void, g_object_get, (void *, const char *, ...)) \
+    F(void *, g_object_ref, (void *)) \
     F(void, g_object_unref, (void *)) \
     F(void, g_free, (void *)) \
     F(Widget *, webkit_web_view_new, (void)) \
@@ -600,20 +632,26 @@ typedef struct {
     Widget *window;
     Widget *view;
     Widget *content_box;
+    Widget *layout;
     Widget *error_panel;
     Widget *error_retry;
     Widget *error_compat;
     Widget *menu;
     Widget *menu_handle;
+    Widget *handle_box;
+    Widget *hotspot;
     Widget *menu_close;
     Widget *menu_exit;
     Widget *reader_area;
     Widget *actions[3];
     FsrInput *fsr;
     char *adapter_source;
+    char *adapter_source_original;
     char *diagnostics_marker;
     char *diagnostics_log;
     char *preference_request;
+    bool resources_configured;
+    ResourceDiagnostics resources;
     bool loaded;
     bool load_failed;
     bool request_started;
@@ -623,6 +661,23 @@ typedef struct {
     bool compat_requested;
     int64_t load_deadline;
     bool menu_open;
+    bool original_layout;
+    bool hotspot_wanted;
+    bool hotspot_visible;
+    bool handle_visible;
+    bool touch_down;
+    bool touch_forwarded;
+    bool touch_dragged;
+    bool touch_passthrough;
+    bool touch_cancelled;
+    double touch_x, touch_y;
+    uint32_t touch_time;
+    unsigned int touch_button;
+    unsigned int document_epoch;
+    unsigned int touch_epoch;
+    UInt hold_timer;
+    Event *touch_press;
+    int viewport_width, viewport_height;
     bool focused;
     bool reader_status_known;
     bool reader_turn_ready;
@@ -669,8 +724,7 @@ static bool official_document(App *app)
 static const char *const action_scripts[] = {
     "(function(){" OFFICIAL_JS_GUARD "var a=window.__wereadVoyageReader;return !!(a&&a.bookshelf());})();",
     "(function(){" OFFICIAL_JS_GUARD "var a=window.__wereadVoyageReader;return !!(a&&a.contents());})();",
-    "(function(){" OFFICIAL_JS_GUARD "var a=window.__wereadVoyageReader;"
-    "return !!(a&&(a.isToolbarShown()?a.hideToolbar():a.showToolbar()));})();",
+    NULL, /* More toggles the native session's original-layout preference. */
     "(function(){" OFFICIAL_JS_GUARD "var a=window.__wereadVoyageReader;"
     "return !!(a&&a.isReading()&&!a.hasOverlay()&&a.turnPage('previous'));})();",
     "(function(){" OFFICIAL_JS_GUARD "var a=window.__wereadVoyageReader;"
@@ -693,7 +747,7 @@ static void log_event(App *app, const char *label)
     struct stat info;
     if (fstat(fd, &info) == 0 && S_ISREG(info.st_mode) && info.st_nlink == 1) {
         char timestamp[32];
-        char line[128];
+        char line[256];
         time_t now = time(NULL);
         struct tm local;
         if (localtime_r(&now, &local) &&
@@ -704,6 +758,81 @@ static void log_event(App *app, const char *label)
         }
     }
     close(fd);
+}
+
+/* The stock WebKit 1.x build does not require a per-resource error signal.
+ * Optional SoupSession completion diagnostics supply network status classes
+ * without retaining request details. No callback is installed by default. */
+static pthread_mutex_t resource_diagnostics_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void flush_resource_diagnostics(App *app, bool force)
+{
+    if (!app->resources_configured) return;
+    char label[192];
+    bool report = false;
+    int64_t now = api.g_get_monotonic_time();
+    pthread_mutex_lock(&resource_diagnostics_lock);
+    if (app->resources.enabled && (force || now >= app->resources.report_after)) {
+        if (diagnostics_enabled(app))
+            report = resource_diagnostics_summary(&app->resources, now, force,
+                                                   label, sizeof(label));
+        else
+            resource_diagnostics_begin(&app->resources, false, now);
+    }
+    pthread_mutex_unlock(&resource_diagnostics_lock);
+    if (report) log_event(app, label);
+}
+
+static void begin_resource_cycle(App *app)
+{
+    if (!app->resources_configured) return;
+    flush_resource_diagnostics(app, true);
+    pthread_mutex_lock(&resource_diagnostics_lock);
+    resource_diagnostics_begin(&app->resources, diagnostics_enabled(app),
+                                api.g_get_monotonic_time());
+    pthread_mutex_unlock(&resource_diagnostics_lock);
+}
+
+static void count_blocked_resource(App *app, const char *uri, bool redirect)
+{
+    if (!app->resources_configured) return;
+    pthread_mutex_lock(&resource_diagnostics_lock);
+    resource_diagnostics_block(&app->resources, uri, redirect);
+    pthread_mutex_unlock(&resource_diagnostics_lock);
+}
+
+static void on_soup_unqueued(Object *session, Object *message, void *data)
+{
+    (void)session;
+    App *app = data;
+    pthread_mutex_lock(&resource_diagnostics_lock);
+    if (app->resources.enabled && has_property(message, "status-code")) {
+        UInt status = 0;
+        api.g_object_get(message, "status-code", &status, NULL);
+        resource_diagnostics_status(&app->resources, status);
+    }
+    pthread_mutex_unlock(&resource_diagnostics_lock);
+}
+
+static void configure_resource_diagnostics(App *app, Object *session)
+{
+    app->resources_configured = diagnostics_enabled(app);
+    if (!app->resources_configured) return;
+    Type (*session_type)(void) = dlsym(RTLD_DEFAULT, "soup_session_get_type");
+    bool network = session_type && api.g_signal_lookup("request-unqueued", session_type()) &&
+        api.g_signal_connect_data(session, "request-unqueued", (Callback)on_soup_unqueued,
+                                  app, NULL, 0) != 0;
+    log_event(app, network ? "resources monitor=network-and-policy" :
+                             "resources monitor=policy-only");
+}
+
+static void stop_resource_diagnostics(App *app)
+{
+    if (!app->resources_configured) return;
+    flush_resource_diagnostics(app, true);
+    pthread_mutex_lock(&resource_diagnostics_lock);
+    resource_diagnostics_begin(&app->resources, false, 0);
+    pthread_mutex_unlock(&resource_diagnostics_lock);
 }
 
 /* The stock Voyage window manager reads these title properties and
@@ -761,10 +890,24 @@ static bool evaluate_boolean(App *app, const char *script)
     return official_document(app) && evaluate_main_boolean(app, script);
 }
 
+static void update_native_entry(App *app);
+
 static bool perform_action(App *app, unsigned int action)
 {
     static const char *const names[] = {"bookshelf", "contents", "more", "previous", "next"};
-    bool succeeded = evaluate_boolean(app, action_scripts[action]);
+    const char *script = action_scripts[action];
+    if (action == 2 && official_document(app)) {
+        app->original_layout = !app->original_layout;
+        script = app->original_layout ?
+            "(function(){" OFFICIAL_JS_GUARD "var a=window.__wereadVoyageReader;"
+            "return !!(a&&a.restoreOriginalLayout());})();" :
+            "(function(){" OFFICIAL_JS_GUARD "var a=window.__wereadVoyageReader;"
+            "return !!(a&&a.setOriginalLayout(false));})();";
+        log_event(app, app->original_layout ? "layout preference=original" :
+                                             "layout preference=visual-hidden");
+    }
+    bool succeeded = script && evaluate_boolean(app, script);
+    if (action == 2) update_native_entry(app);
     char label[64];
     snprintf(label, sizeof(label), "action %s result=%s", names[action],
              succeeded ? "accepted" : "unavailable");
@@ -935,6 +1078,56 @@ static void suspend_fsr(App *app)
     }
 }
 
+static void raise_widget_window(Widget *widget)
+{
+    void *window = api.gtk_widget_get_window(widget);
+    if (window) api.gdk_window_raise(window);
+}
+
+static void apply_native_entry(App *app)
+{
+    bool available = !app->menu_open && !app->error_visible;
+    bool hotspot = available && app->hotspot_wanted;
+    bool handle = available && !hotspot;
+    /* Keep an intercepted gesture on its original input window until release. */
+    if (app->touch_down) {
+        hotspot = app->hotspot_visible;
+        handle = false;
+    }
+    if (app->hotspot && app->hotspot_visible != hotspot) {
+        app->hotspot_visible = hotspot;
+        if (hotspot) api.gtk_widget_show(app->hotspot);
+        else api.gtk_widget_hide(app->hotspot);
+        log_event(app, hotspot ? "hotspot active" : "hotspot inactive");
+    }
+    if (app->handle_box && app->handle_visible != handle) {
+        app->handle_visible = handle;
+        if (handle) {
+            api.gtk_widget_show_all(app->handle_box);
+            raise_widget_window(app->handle_box);
+        } else {
+            api.gtk_widget_hide(app->handle_box);
+        }
+    }
+}
+
+static bool native_hotspot_eligible(App *app, bool refresh)
+{
+    static const char reading_script[] =
+        "(function(){" OFFICIAL_JS_GUARD
+        "var a=window.__wereadVoyageReader;return !!(a&&a.isReading()&&!a.hasOverlay());})();";
+    static const char refreshed_script[] =
+        "(function(){" OFFICIAL_JS_GUARD
+        "var a=window.__wereadVoyageReader;return !!(a&&a.refresh().recognized&&!a.hasOverlay());})();";
+    return app->focused && evaluate_boolean(app, refresh ? refreshed_script : reading_script);
+}
+
+static void update_native_entry(App *app)
+{
+    app->hotspot_wanted = native_hotspot_eligible(app, false);
+    apply_native_entry(app);
+}
+
 static Bool poll_reader(void *data)
 {
     App *app = data;
@@ -961,6 +1154,7 @@ static Bool poll_reader(void *data)
             log_event(app, active ? "input evdev-grabbed" : "input evdev-released");
         }
     }
+    if (!app->menu_open) update_native_entry(app);
     return 1;
 }
 
@@ -990,15 +1184,14 @@ static void set_actions(App *app)
         "(function(){" OFFICIAL_JS_GUARD "var a=window.__wereadVoyageReader;"
         "return !!(a&&a.refresh().canBookshelf&&!a.hasOverlay());})();",
         "(function(){" OFFICIAL_JS_GUARD "var a=window.__wereadVoyageReader;"
-        "return !!(a&&a.refresh().canContents&&!a.hasOverlay());})();",
-        "(function(){" OFFICIAL_JS_GUARD "var a=window.__wereadVoyageReader;"
-        "return !!(a&&a.refresh().recognized&&!a.hasOverlay());})();"
+        "return !!(a&&a.refresh().canContents&&!a.hasOverlay());})();"
     };
     bool available[3];
-    for (size_t i = 0; i < sizeof(checks) / sizeof(checks[0]); ++i) {
+    for (size_t i = 0; i < sizeof(checks) / sizeof(checks[0]); ++i)
         available[i] = evaluate_boolean(app, checks[i]);
+    available[2] = official_document(app);
+    for (size_t i = 0; i < 3; ++i)
         api.gtk_widget_set_sensitive(app->actions[i], available[i]);
-    }
     if (app->menu_open) {
         char label[80];
         snprintf(label, sizeof(label), "menu controls bookshelf=%d contents=%d more=%d",
@@ -1007,9 +1200,9 @@ static void set_actions(App *app)
     }
 }
 
-/* Both native menu pages occupy one fixed-height slot in the same
- * GtkWindow. The input-only EventBox above the book consumes outside
- * touches while the menu is open without painting over the book. */
+/* All controls are child windows of one GtkLayout and one GtkWindow.
+ * The WebView always occupies the full allocation; the menu is stacked
+ * above it, while the full reader EventBox consumes outside dismissal. */
 static void show_menu(App *app)
 {
     if (app->menu_open || app->error_visible) return;
@@ -1017,9 +1210,11 @@ static void show_menu(App *app)
     report_input_gate(app, INPUT_GATE_MENU);
     set_whisper_touch(app, false);
     suspend_fsr(app);
+    apply_native_entry(app);
     api.gtk_event_box_set_above_child(app->reader_area, 1);
     set_actions(app);
-    api.gtk_notebook_set_current_page(app->menu, 1);
+    api.gtk_widget_show_all(app->menu);
+    raise_widget_window(app->menu);
     log_event(app, "menu opened");
 }
 
@@ -1027,10 +1222,214 @@ static void hide_menu(App *app)
 {
     if (!app->menu_open) return;
     app->menu_open = false;
+    api.gtk_widget_hide(app->menu);
     api.gtk_event_box_set_above_child(app->reader_area, 0);
-    api.gtk_notebook_set_current_page(app->menu, 0);
     if (!app->error_visible && app->focused) api.gtk_widget_grab_focus(app->view);
+    apply_native_entry(app);
     log_event(app, "menu closed");
+}
+
+static void cancel_hold_timer(App *app)
+{
+    if (app->hold_timer) {
+        api.g_source_remove(app->hold_timer);
+        app->hold_timer = 0;
+    }
+}
+
+static void clear_hotspot_touch(App *app)
+{
+    cancel_hold_timer(app);
+    if (app->touch_press) api.gdk_event_free(app->touch_press);
+    app->touch_press = NULL;
+    app->touch_down = false;
+    app->touch_forwarded = false;
+    app->touch_dragged = false;
+    app->touch_passthrough = false;
+    app->touch_cancelled = false;
+}
+
+/* A gesture belongs to the document that received its initial press. */
+static bool forward_pointer_event(App *app, Event *event, unsigned int epoch)
+{
+    if (!event || !app->focused || !app->loaded || epoch != app->document_epoch)
+        return false;
+    void *window = api.gtk_widget_get_window(app->view);
+    if (!window) return false;
+    Event *copy = api.gdk_event_copy(event);
+    if (!copy) return false;
+    PointerEvent *pointer = copy;
+    void *old_window = pointer->window;
+    pointer->window = api.g_object_ref(window);
+    if (old_window) api.g_object_unref(old_window);
+    double root_x, root_y;
+    int origin_x = 0, origin_y = 0;
+    if (api.gdk_event_get_root_coords(event, &root_x, &root_y) &&
+        api.gdk_window_get_origin(window, &origin_x, &origin_y)) {
+        pointer->x = root_x - origin_x;
+        pointer->y = root_y - origin_y;
+    }
+    /* Direct widget event delivery bypasses our own sibling input window. */
+    api.gtk_widget_event(app->view, copy);
+    api.gdk_event_free(copy);
+    return true;
+}
+
+static bool forward_initial_press(App *app)
+{
+    if (!app->touch_down || app->touch_forwarded || !app->touch_press)
+        return app->touch_forwarded;
+    app->touch_forwarded = true;
+    unsigned int epoch = app->touch_epoch;
+    if (!forward_pointer_event(app, app->touch_press, epoch)) {
+        if (app->touch_down && app->touch_epoch == epoch)
+            app->touch_forwarded = false;
+        return false;
+    }
+    return true;
+}
+
+static Bool on_hotspot_hold(void *data)
+{
+    App *app = data;
+    app->hold_timer = 0;
+    if (app->touch_down && !app->touch_forwarded) {
+        if (!native_hotspot_eligible(app, true)) {
+            app->hotspot_wanted = false;
+            app->touch_cancelled = true;
+            return 0;
+        }
+        bool forwarded = forward_initial_press(app);
+        log_event(app, forwarded ? "hotspot gesture=hold-forwarded" :
+                                   "hotspot gesture=replay-unavailable");
+    }
+    return 0;
+}
+
+static bool hotspot_moved(App *app, const PointerEvent *event)
+{
+    double dx = event->x - app->touch_x;
+    double dy = event->y - app->touch_y;
+    return dx > HOTSPOT_DRAG_PIXELS || dx < -HOTSPOT_DRAG_PIXELS ||
+           dy > HOTSPOT_DRAG_PIXELS || dy < -HOTSPOT_DRAG_PIXELS;
+}
+
+static Bool on_hotspot_press(Widget *widget, ButtonEvent *event, void *data)
+{
+    (void)widget;
+    App *app = data;
+    if (app->touch_down || event->pointer.type != GDK_BUTTON_PRESS) return 1;
+    if (!app->hotspot_visible || app->menu_open) return 1;
+    app->touch_down = true;
+    app->touch_epoch = app->document_epoch;
+    app->touch_x = event->pointer.x;
+    app->touch_y = event->pointer.y;
+    app->touch_time = event->pointer.time;
+    app->touch_button = event->button;
+    app->touch_press = api.gdk_event_copy((Event *)event);
+    bool eligible = native_hotspot_eligible(app, true);
+    if (!eligible) app->hotspot_wanted = false;
+    if (event->button == 1 && eligible) {
+        app->hold_timer = api.g_timeout_add(HOTSPOT_HOLD_MS, on_hotspot_hold, app);
+    } else {
+        /* A real overlay may appear between periodic checks. Pass that
+         * first touch through normally, then unmap the stale hotspot. */
+        app->touch_passthrough = true;
+        forward_initial_press(app);
+    }
+    return 1;
+}
+
+static Bool on_hotspot_motion(Widget *widget, PointerEvent *event, void *data)
+{
+    (void)widget;
+    App *app = data;
+    if (!app->touch_down || app->touch_cancelled) return 1;
+    if (!app->touch_forwarded && hotspot_moved(app, event)) {
+        app->touch_dragged = true;
+        cancel_hold_timer(app);
+        if (!app->touch_passthrough && !native_hotspot_eligible(app, true)) {
+            app->hotspot_wanted = false;
+            app->touch_cancelled = true;
+            return 1;
+        }
+        bool forwarded = forward_initial_press(app);
+        log_event(app, forwarded ? "hotspot gesture=drag-forwarded" :
+                                   "hotspot gesture=replay-unavailable");
+    }
+    if (app->touch_down && app->touch_forwarded)
+        forward_pointer_event(app, (Event *)event, app->touch_epoch);
+    return 1;
+}
+
+/* WebKit receives a replayed hold press later than the physical press.
+ * Keep selection motion and release intact, but consume any click derived
+ * from that replay in the same first-party document. The listener disarms
+ * after the first click or the next event-loop task. */
+static void guard_replayed_click(App *app)
+{
+    static const char script[] =
+        "(function(){" OFFICIAL_JS_GUARD
+        "var w=window,armed=true;"
+        "function clear(){if(armed){armed=false;w.removeEventListener('click',block,true);}}"
+        "function block(e){clear();e.preventDefault();"
+        "if(e.stopImmediatePropagation)e.stopImmediatePropagation();else e.stopPropagation();}"
+        "w.addEventListener('click',block,true);w.setTimeout(clear,0);})();";
+    if (official_document(app))
+        api.webkit_web_view_execute_script(app->view, script);
+}
+
+static Bool on_hotspot_release(Widget *widget, ButtonEvent *event, void *data)
+{
+    (void)widget;
+    App *app = data;
+    if (!app->touch_down || app->touch_button != event->button) return 1;
+    uint32_t elapsed = event->pointer.time - app->touch_time;
+    bool inside = event->pointer.x >= 0 && event->pointer.x < app->viewport_width &&
+                  event->pointer.y >= 0 && event->pointer.y < app->viewport_height / 5;
+    bool tap = event->button == 1 && inside && !app->touch_forwarded &&
+               !app->touch_passthrough && !app->touch_cancelled &&
+               !app->touch_dragged && !hotspot_moved(app, &event->pointer) &&
+               elapsed < HOTSPOT_HOLD_MS && app->touch_epoch == app->document_epoch;
+    cancel_hold_timer(app);
+    if (tap && !native_hotspot_eligible(app, true)) {
+        app->hotspot_wanted = false;
+        app->touch_cancelled = true;
+        tap = false;
+    }
+    if (!tap && !app->touch_cancelled) {
+        if (!app->touch_forwarded) {
+            bool forwarded = forward_initial_press(app);
+            log_event(app, forwarded ? "hotspot gesture=release-forwarded" :
+                                       "hotspot gesture=replay-unavailable");
+        }
+        if (app->touch_down && app->touch_forwarded) {
+            if (event->button == 1 && !app->touch_passthrough &&
+                app->touch_epoch == app->document_epoch)
+                guard_replayed_click(app);
+            forward_pointer_event(app, (Event *)event, app->touch_epoch);
+        }
+    }
+    clear_hotspot_touch(app);
+    apply_native_entry(app);
+    if (tap) {
+        log_event(app, "hotspot tap");
+        show_menu(app);
+    }
+    return 1;
+}
+
+static Bool on_hotspot_grab_broken(Widget *widget, Event *event, void *data)
+{
+    (void)widget;
+    (void)event;
+    App *app = data;
+    if (app->touch_down) {
+        clear_hotspot_touch(app);
+        apply_native_entry(app);
+        log_event(app, "hotspot gesture=grab-broken");
+    }
+    return 0;
 }
 
 static void on_menu_handle(Widget *button, void *data)
@@ -1058,14 +1457,16 @@ static void show_load_error(App *app, const char *diagnostic)
     app->committed = false;
     app->adapter_injected = false;
     app->load_deadline = 0;
+    clear_hotspot_touch(app);
+    app->hotspot_wanted = false;
     hide_menu(app);
+    apply_native_entry(app);
     set_whisper_touch(app, false);
     suspend_fsr(app);
     set_actions(app);
     log_event(app, diagnostic);
     api.webkit_web_view_stop_loading(app->view);
-    api.gtk_widget_hide(app->menu);
-    api.gtk_widget_hide(app->reader_area);
+    api.gtk_widget_hide(app->layout);
     api.gtk_widget_show_all(app->error_panel);
     api.gtk_widget_grab_focus(app->error_retry);
 }
@@ -1081,10 +1482,12 @@ static void start_site_load(App *app)
     app->adapter_injected = false;
     app->request_started = true;
     app->load_deadline = api.g_get_monotonic_time() + LOAD_TIMEOUT_US;
+    clear_hotspot_touch(app);
+    app->hotspot_wanted = false;
     api.gtk_widget_hide(app->error_panel);
-    api.gtk_widget_show_all(app->menu);
-    api.gtk_notebook_set_current_page(app->menu, 0);
     api.gtk_widget_show_all(app->reader_area);
+    api.gtk_widget_show(app->layout);
+    apply_native_entry(app);
     api.gtk_widget_grab_focus(app->view);
     api.webkit_web_view_load_uri(app->view, SITE_URL);
 }
@@ -1164,6 +1567,9 @@ static Bool on_focus_out(Widget *widget, Event *event, void *data)
     App *app = data;
     if (app->focused) refresh_preference_after_focus(app, false);
     app->focused = false;
+    clear_hotspot_touch(app);
+    app->hotspot_wanted = false;
+    apply_native_entry(app);
     log_event(app, "focus out");
     report_input_gate(app, INPUT_GATE_UNFOCUSED);
     set_whisper_touch(app, false);
@@ -1248,7 +1654,10 @@ static Bool on_navigation(Widget *view, void *frame, void *request,
     const char *uri = api.webkit_network_request_get_uri(request);
     bool allowed = main_frame(app, frame) ? is_https(uri) : is_safe_subresource(uri);
     if (allowed) api.webkit_web_policy_decision_use(decision);
-    else api.webkit_web_policy_decision_ignore(decision);
+    else {
+        count_blocked_resource(app, uri, false);
+        api.webkit_web_policy_decision_ignore(decision);
+    }
     return 1;
 }
 
@@ -1283,10 +1692,11 @@ static void on_resource(Widget *view, void *frame, void *resource,
     (void)view;
     (void)frame;
     (void)resource;
-    (void)data;
     const char *uri = api.webkit_network_request_get_uri(request);
-    if (!is_safe_subresource(uri) || (redirect && !is_https(uri)))
+    if (!is_safe_subresource(uri) || (redirect && !is_https(uri))) {
+        count_blocked_resource(data, uri, redirect != NULL);
         api.webkit_network_request_set_uri(request, "about:blank");
+    }
 }
 
 static bool main_document_https(App *app)
@@ -1318,7 +1728,8 @@ static void accept_ready_document(App *app, bool finished)
     }
     if (!app->adapter_injected && official_document(app)) {
         app->adapter_injected = true;
-        api.webkit_web_view_execute_script(app->view, app->adapter_source);
+        api.webkit_web_view_execute_script(app->view, app->original_layout ?
+            app->adapter_source_original : app->adapter_source);
         poll_reader(app);
         set_actions(app);
     }
@@ -1329,7 +1740,12 @@ static void on_load_start(Widget *view, void *frame, void *data)
     (void)view;
     App *app = data;
     if (!main_frame(app, frame) || !app->request_started || app->error_visible) return;
+    begin_resource_cycle(app);
+    ++app->document_epoch;
+    clear_hotspot_touch(app);
+    app->hotspot_wanted = false;
     hide_menu(app);
+    apply_native_entry(app);
     app->loaded = false;
     app->reader_status_known = false;
     app->adapter_status_known = false;
@@ -1369,6 +1785,7 @@ static Bool on_load_error(Widget *view, void *frame, const char *uri, GError *er
     App *app = data;
     if (!main_frame(app, frame) || !app->request_started) return 0;
     if (app->error_visible || is_cancelled_load(error)) return 1;
+    flush_resource_diagnostics(app, true);
     show_load_error(app, "load main-document-error");
     return 1;
 }
@@ -1378,6 +1795,7 @@ static void on_load_finish(Widget *view, void *frame, void *data)
     (void)view;
     App *app = data;
     if (!main_frame(app, frame) || !app->request_started || app->error_visible) return;
+    flush_resource_diagnostics(app, true);
     if (app->load_failed || !main_document_https(app)) {
         show_load_error(app, "load main-document-unavailable");
         return;
@@ -1394,22 +1812,28 @@ static char *app_path(const char *app_dir, const char *suffix)
     return path;
 }
 
-static char *read_adapter(const char *app_dir)
+static char *read_adapter(const char *app_dir, bool original_layout)
 {
     const char suffix[] = "/waf/reader-adapter.js";
     const char prefix[] = "(function(){" OFFICIAL_JS_GUARD "\n";
-    const char finish[] =
+    const char *finish = original_layout ?
         "\nif(window.__wereadVoyageReader&&window.__wereadVoyageReader.dispose)"
         "window.__wereadVoyageReader.dispose();"
         "if(window.WereadReader&&window.WereadReader.create)"
-        "window.__wereadVoyageReader=window.WereadReader.create(document,{});"
+        "window.__wereadVoyageReader=window.WereadReader.create(document,{originalLayout:true});"
+        "if(window.__wereadVoyageReader)window.__wereadVoyageReader.refresh();})();" :
+        "\nif(window.__wereadVoyageReader&&window.__wereadVoyageReader.dispose)"
+        "window.__wereadVoyageReader.dispose();"
+        "if(window.WereadReader&&window.WereadReader.create)"
+        "window.__wereadVoyageReader=window.WereadReader.create(document,{originalLayout:false});"
         "if(window.__wereadVoyageReader)window.__wereadVoyageReader.refresh();})();";
+    size_t finish_size = strlen(finish) + 1;
     char *path = app_path(app_dir, suffix);
     if (!path) return NULL;
     FILE *file = fopen(path, "rb");
     free(path);
     if (!file) return NULL;
-    char *source = malloc(MAX_SCRIPT_BYTES + sizeof(prefix) + sizeof(finish));
+    char *source = malloc(MAX_SCRIPT_BYTES + sizeof(prefix) + finish_size);
     if (!source) {
         fclose(file);
         return NULL;
@@ -1422,7 +1846,7 @@ static char *read_adapter(const char *app_dir)
         free(source);
         return NULL;
     }
-    memcpy(source + sizeof(prefix) - 1 + size, finish, sizeof(finish));
+    memcpy(source + sizeof(prefix) - 1 + size, finish, finish_size);
     return source;
 }
 
@@ -1469,6 +1893,7 @@ static Bool poll_signals(void *data)
         api.gtk_main_quit();
         return 0;
     }
+    flush_resource_diagnostics(app, false);
     if (app->load_deadline && app->committed)
         accept_ready_document(app, false);
     if (app->load_deadline && api.g_get_monotonic_time() >= app->load_deadline)
@@ -1476,6 +1901,9 @@ static Bool poll_signals(void *data)
     if (power_changed) {
         power_changed = 0;
         if (!awake_for_mapping(app)) {
+            clear_hotspot_touch(app);
+            app->hotspot_wanted = false;
+            apply_native_entry(app);
             set_whisper_touch(app, false);
             suspend_fsr(app);
             memset(app->keys, 0, sizeof(app->keys));
@@ -1517,6 +1945,27 @@ static bool validate_webkit_signals(void)
     return true;
 }
 
+static void size_reader_layout(App *app, int width, int height)
+{
+    if (width <= 0 || height <= 0 ||
+        (app->viewport_width == width && app->viewport_height == height)) return;
+    app->viewport_width = width;
+    app->viewport_height = height;
+    int handle_width = width < HANDLE_WIDTH ? width : HANDLE_WIDTH;
+    api.gtk_layout_set_size(app->layout, (UInt)width, (UInt)height);
+    api.gtk_widget_set_size_request(app->reader_area, width, height);
+    api.gtk_widget_set_size_request(app->hotspot, width, height / 5);
+    api.gtk_widget_set_size_request(app->menu, width, MENU_HEIGHT);
+    api.gtk_widget_set_size_request(app->handle_box, handle_width, HANDLE_HEIGHT);
+    api.gtk_layout_move(app->layout, app->handle_box, width - handle_width, 0);
+}
+
+static void on_layout_size(Widget *widget, Allocation *allocation, void *data)
+{
+    (void)widget;
+    size_reader_layout(data, allocation->width, allocation->height);
+}
+
 static bool build_window(App *app)
 {
     void *screen = api.gdk_screen_get_default();
@@ -1525,30 +1974,46 @@ static bool build_window(App *app)
 
     app->window = api.gtk_window_new(GTK_WINDOW_TOPLEVEL);
     app->content_box = api.gtk_vbox_new(0, 0);
+    app->layout = api.gtk_layout_new(NULL, NULL);
     app->error_panel = api.gtk_vbox_new(0, 12);
-    app->menu = api.gtk_notebook_new();
+    app->menu = api.gtk_event_box_new();
+    app->handle_box = api.gtk_event_box_new();
     app->menu_handle = api.gtk_button_new_with_label("菜单 / 退出");
+    app->hotspot = api.gtk_event_box_new();
     app->reader_area = api.gtk_event_box_new();
     Widget *menu_row = api.gtk_hbox_new(1, 0);
-    if (!app->window || !app->content_box || !app->error_panel || !app->menu ||
-        !app->menu_handle || !app->reader_area || !menu_row) return false;
+    if (!app->window || !app->content_box || !app->layout || !app->error_panel ||
+        !app->menu || !app->handle_box || !app->menu_handle || !app->hotspot ||
+        !app->reader_area || !menu_row) return false;
 
     api.gtk_window_set_title(app->window, APP_TITLE_WT_OFF);
     api.gtk_window_set_decorated(app->window, 0);
     api.gtk_window_set_default_size(app->window, width, height);
     api.gtk_window_fullscreen(app->window);
     api.gtk_container_add(app->window, app->content_box);
+    api.gtk_box_pack_start(app->content_box, app->layout, 1, 1, 0);
 
-    api.gtk_notebook_set_show_tabs(app->menu, 0);
-    api.gtk_notebook_set_show_border(app->menu, 0);
-    api.gtk_widget_set_size_request(app->menu_handle, -1, MENU_HEIGHT);
-    api.gtk_button_set_relief(app->menu_handle, GTK_RELIEF_NONE);
-    api.gtk_notebook_append_page(app->menu, app->menu_handle, NULL);
-    api.gtk_notebook_append_page(app->menu, menu_row, NULL);
-    api.gtk_box_pack_start(app->content_box, app->menu, 0, 1, 0);
-    CONNECT(app->menu_handle, "button-press-event", on_menu_press, app);
-    CONNECT(app->menu_handle, "clicked", on_menu_handle, app);
+    api.gtk_event_box_set_visible_window(app->reader_area, 0);
+    api.gtk_event_box_set_above_child(app->reader_area, 0);
+    api.gtk_widget_add_events(app->reader_area, GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK);
+    api.gtk_container_add(app->reader_area, app->view);
+    api.gtk_layout_put(app->layout, app->reader_area, 0, 0);
+    CONNECT(app->reader_area, "button-press-event", on_reader_area_press, app);
+    CONNECT(app->reader_area, "button-release-event", on_reader_area_release, app);
 
+    api.gtk_event_box_set_visible_window(app->hotspot, 0);
+    api.gtk_event_box_set_above_child(app->hotspot, 1);
+    api.gtk_widget_add_events(app->hotspot, GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK |
+                              GDK_POINTER_MOTION_MASK);
+    api.gtk_layout_put(app->layout, app->hotspot, 0, 0);
+    CONNECT(app->hotspot, "button-press-event", on_hotspot_press, app);
+    CONNECT(app->hotspot, "button-release-event", on_hotspot_release, app);
+    CONNECT(app->hotspot, "motion-notify-event", on_hotspot_motion, app);
+    CONNECT(app->hotspot, "grab-broken-event", on_hotspot_grab_broken, app);
+
+    api.gtk_event_box_set_visible_window(app->menu, 1);
+    api.gtk_container_add(app->menu, menu_row);
+    api.gtk_layout_put(app->layout, app->menu, 0, 0);
     const char *const labels[] = {"收起", "书架", "目录", "更多", "退出阅读"};
     for (size_t i = 0; i < sizeof(labels) / sizeof(labels[0]); ++i) {
         Widget *button = api.gtk_button_new_with_label(labels[i]);
@@ -1562,13 +2027,13 @@ static bool build_window(App *app)
         CONNECT(button, "clicked", on_menu_action, app);
     }
 
-    api.gtk_event_box_set_visible_window(app->reader_area, 0);
-    api.gtk_event_box_set_above_child(app->reader_area, 0);
-    api.gtk_widget_add_events(app->reader_area, GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK);
-    api.gtk_container_add(app->reader_area, app->view);
-    api.gtk_box_pack_start(app->content_box, app->reader_area, 1, 1, 0);
-    CONNECT(app->reader_area, "button-press-event", on_reader_area_press, app);
-    CONNECT(app->reader_area, "button-release-event", on_reader_area_release, app);
+    api.gtk_event_box_set_visible_window(app->handle_box, 1);
+    api.gtk_container_add(app->handle_box, app->menu_handle);
+    api.gtk_layout_put(app->layout, app->handle_box, 0, 0);
+    CONNECT(app->menu_handle, "button-press-event", on_menu_press, app);
+    CONNECT(app->menu_handle, "clicked", on_menu_handle, app);
+    size_reader_layout(app, width, height);
+    CONNECT(app->layout, "size-allocate", on_layout_size, app);
 
     api.gtk_box_pack_start(app->content_box, app->error_panel, 1, 1, 0);
     api.gtk_container_set_border_width(app->error_panel, 32);
@@ -1693,13 +2158,15 @@ int main(int argc, char **argv)
         app.preference_request = app_path(app.options.preference_file, ".request");
         if (!app.preference_request) return 1;
     }
-    app.adapter_source = read_adapter(app.options.app_dir);
-    if (!app.adapter_source) {
+    app.adapter_source = read_adapter(app.options.app_dir, false);
+    app.adapter_source_original = read_adapter(app.options.app_dir, true);
+    if (!app.adapter_source || !app.adapter_source_original) {
         fprintf(stderr, "weread-host: reader adapter unavailable\n");
         return 1;
     }
     if (!build_window(&app)) return 1;
-    log_event(&app, "menu native-strip height=64");
+    configure_resource_diagnostics(&app, session);
+    log_event(&app, "menu native-hotspot top=20percent");
     log_event(&app, "input wm-whisper-touch=disabled");
     if (app.options.mapped_input) {
         app.fsr = fsr_input_new(on_fsr_turn, &app);
@@ -1710,16 +2177,17 @@ int main(int argc, char **argv)
     app.running = true;
     api.g_timeout_add(150, poll_signals, &app);
     api.g_timeout_add(500, poll_reader, &app);
-    api.gtk_widget_show_all(app.menu);
-    api.gtk_notebook_set_current_page(app.menu, 0);
     api.gtk_widget_show_all(app.reader_area);
+    api.gtk_widget_show(app.layout);
     api.gtk_widget_show(app.content_box);
     api.gtk_widget_show(app.window);
     api.gtk_window_present(app.window);
     start_site_load(&app);
     api.gtk_main();
 
+    stop_resource_diagnostics(&app);
     app.running = false;
+    clear_hotspot_touch(&app);
     set_whisper_touch(&app, false);
     fsr_input_free(app.fsr);
     app.fsr = NULL;
@@ -1728,6 +2196,7 @@ int main(int argc, char **argv)
     cleanup_stock_revocation();
     if (app.ready) unlink(app.options.ready_file);
     free(app.adapter_source);
+    free(app.adapter_source_original);
     free(app.diagnostics_marker);
     free(app.diagnostics_log);
     free(app.preference_request);

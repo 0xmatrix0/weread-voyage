@@ -46,8 +46,11 @@ static bool document_ready;
 static int view_load_status;
 static bool menu_availability[3];
 static bool action_result = true;
-static int test_widgets[11];
-static int menu_page;
+static int test_widgets[16];
+static int forwarded_types[16], forwarded_count;
+static Widget *sized_widgets[8];
+static int sized_widths[8], sized_heights[8], size_count;
+static UInt fake_timer;
 static bool reader_above;
 static unsigned int title_changes;
 static const char *window_title;
@@ -129,7 +132,8 @@ static void js_release(void *source)
 static bool is_action_script(const char *script)
 {
     return strstr(script, ".bookshelf()") || strstr(script, ".contents()") ||
-           strstr(script, ".showToolbar()") || strstr(script, ".turnPage(");
+           strstr(script, ".restoreOriginalLayout()") ||
+           strstr(script, ".setOriginalLayout(false)") || strstr(script, ".turnPage(");
 }
 
 static void *js_evaluate(void *context, void *source, void *this_object,
@@ -171,10 +175,75 @@ static void set_window_title(Widget *widget, const char *title)
     window_title = title;
     ++title_changes;
 }
-static void notebook_current_page(Widget *widget, int page)
+static void *widget_window(Widget *widget)
+{
+    return widget;
+}
+static void raise_window(void *window)
+{
+    (void)window;
+}
+static Event *copy_event(Event *event)
+{
+    Event *copy = malloc(sizeof(ButtonEvent));
+    assert(copy);
+    memcpy(copy, event, sizeof(ButtonEvent));
+    return copy;
+}
+static void free_event(Event *event)
+{
+    free(event);
+}
+static void *ref_object(void *object)
+{
+    return object;
+}
+static void unref_object(void *object)
+{
+    (void)object;
+}
+static Bool root_coords(Event *event, double *x, double *y)
+{
+    (void)event; (void)x; (void)y;
+    return 0;
+}
+static int window_origin(void *window, int *x, int *y)
+{
+    (void)window; (void)x; (void)y;
+    return 0;
+}
+static Bool widget_event(Widget *widget, Event *event)
 {
     (void)widget;
-    menu_page = page;
+    assert(forwarded_count < (int)(sizeof(forwarded_types) / sizeof(forwarded_types[0])));
+    forwarded_types[forwarded_count++] = ((PointerEvent *)event)->type;
+    return 1;
+}
+static UInt add_timeout(UInt interval, Bool (*callback)(void *), void *data)
+{
+    (void)interval; (void)callback; (void)data;
+    return ++fake_timer;
+}
+static Bool remove_source(UInt timer)
+{
+    (void)timer;
+    return 1;
+}
+static void layout_size(Widget *widget, UInt width, UInt height)
+{
+    (void)widget; (void)width; (void)height;
+}
+static void widget_size(Widget *widget, int width, int height)
+{
+    assert(size_count < (int)(sizeof(sized_widgets) / sizeof(sized_widgets[0])));
+    sized_widgets[size_count] = widget;
+    sized_widths[size_count] = width;
+    sized_heights[size_count] = height;
+    ++size_count;
+}
+static void layout_move(Widget *layout, Widget *widget, int x, int y)
+{
+    (void)layout; (void)widget; (void)x; (void)y;
 }
 static void reader_set_above(Widget *widget, Bool above)
 {
@@ -237,10 +306,24 @@ static void configure_stubs(void)
     api.JSValueToBoolean = js_to_boolean;
     api.gtk_widget_set_sensitive = widget_sensitive;
     api.gtk_window_set_title = set_window_title;
-    api.gtk_notebook_set_current_page = notebook_current_page;
+    api.gtk_widget_get_window = widget_window;
+    api.gdk_window_raise = raise_window;
+    api.gdk_event_copy = copy_event;
+    api.gdk_event_free = free_event;
+    api.g_object_ref = ref_object;
+    api.g_object_unref = unref_object;
+    api.gdk_event_get_root_coords = root_coords;
+    api.gdk_window_get_origin = window_origin;
+    api.gtk_widget_event = widget_event;
+    api.g_timeout_add = add_timeout;
+    api.g_source_remove = remove_source;
+    api.gtk_layout_set_size = layout_size;
+    api.gtk_widget_set_size_request = widget_size;
+    api.gtk_layout_move = layout_move;
     api.gtk_event_box_set_above_child = reader_set_above;
     api.gtk_widget_hide = widget_hide;
     api.gtk_widget_show_all = widget_show_all;
+    api.gtk_widget_show = widget_show_all;
     api.gtk_widget_grab_focus = widget_focus;
     api.webkit_web_view_stop_loading = stop_loading;
     api.gtk_main_quit = main_quit;
@@ -297,6 +380,8 @@ static void test_navigation(void)
     check_navigation(&app, "http://example.org/", &sub_frame_value, false);
     check_navigation(&app, "custom:exit", &sub_frame_value, false);
 
+    app.resources_configured = true;
+    resource_diagnostics_begin(&app.resources, true, 0);
     changed_resource = NULL;
     request_uri = "https://example.org/";
     on_resource(NULL, NULL, NULL, NULL, NULL, &app);
@@ -310,6 +395,8 @@ static void test_navigation(void)
     assert(!changed_resource);
     on_resource(NULL, NULL, NULL, NULL, &app, &app);
     assert(!strcmp(changed_resource, "about:blank"));
+    assert(app.resources.counts[RESOURCE_BLOCK_HTTP] == 1);
+    assert(app.resources.counts[RESOURCE_BLOCK_REDIRECT] == 1);
 
     request_uri = expected_load = "https://example.org/";
     navigation_reason = 0;
@@ -338,10 +425,14 @@ static void test_action_origin(void)
     assert(strstr(executed_script, "ink.weread.qq.com"));
     assert(strstr(executed_script, "weread.qq.com"));
     assert(strstr(executed_script, "location.protocol!=='https:'"));
-    assert(strstr(executed_script, "showToolbar"));
+    assert(strstr(executed_script, "restoreOriginalLayout"));
+    assert(app.original_layout);
+    perform_action(&app, 2);
+    assert(evaluations == 2 && !app.original_layout);
+    assert(strstr(executed_script, "setOriginalLayout(false)"));
     view_uri = "https://weread.qq.com.evil/";
     perform_action(&app, 2);
-    assert(evaluations == 1);
+    assert(evaluations == 2 && !app.original_layout);
 }
 static void test_keys(void)
 {
@@ -401,7 +492,7 @@ static void test_menu_availability(void)
     menu_availability[1] = true;
     menu_availability[2] = false;
     set_actions(&app);
-    assert(!menu_sensitivity[0] && menu_sensitivity[1] && !menu_sensitivity[2]);
+    assert(!menu_sensitivity[0] && menu_sensitivity[1] && menu_sensitivity[2]);
     menu_availability[0] = true;
     menu_availability[2] = true;
     set_actions(&app);
@@ -475,28 +566,41 @@ static void test_whisper_touch_title(void)
     assert(poll_reader(&app) && title_changes == 4);
 }
 
+static void setup_menu_app(App *app)
+{
+    app->view = &main_frame_value;
+    app->menu = &test_widgets[6];
+    app->menu_handle = &test_widgets[7];
+    app->menu_close = &test_widgets[8];
+    app->menu_exit = &test_widgets[9];
+    app->reader_area = &test_widgets[10];
+    app->hotspot = &test_widgets[11];
+    app->handle_box = &test_widgets[12];
+    app->layout = &test_widgets[13];
+    for (size_t i = 0; i < 3; ++i) app->actions[i] = &test_widgets[i];
+    app->focused = true;
+    app->running = true;
+    app->viewport_width = 1080;
+    app->viewport_height = 1440;
+    view_uri = frame_uri = SITE_URL;
+}
+
 static void test_native_menu(void)
 {
     App app = {0};
-    app.view = &main_frame_value;
-    app.menu = &test_widgets[6];
-    app.menu_handle = &test_widgets[7];
-    app.menu_close = &test_widgets[8];
-    app.menu_exit = &test_widgets[9];
-    app.reader_area = &test_widgets[10];
-    for (size_t i = 0; i < 3; ++i) app.actions[i] = &test_widgets[i];
-    app.focused = true;
-    app.running = true;
-    view_uri = frame_uri = SITE_URL;
+    setup_menu_app(&app);
     evaluations = 0;
+    update_native_entry(&app);
+    assert(app.handle_visible && !app.hotspot_visible);
 
-    /* The handle and exit work independently of a loaded or recognized site. */
+    /* The compact handle and exit work independently of recognized content. */
     on_menu_handle(app.menu_handle, &app);
-    assert(app.menu_open && menu_page == 1 && reader_above);
+    assert(app.menu_open && reader_above && shown_widget == app.menu);
     assert(!menu_sensitivity[0] && !menu_sensitivity[1] && !menu_sensitivity[2]);
     assert(on_reader_area_press(app.reader_area, NULL, &app));
     assert(on_reader_area_release(app.reader_area, NULL, &app));
-    assert(!app.menu_open && menu_page == 0 && !reader_above && focused_widget == app.view);
+    assert(!app.menu_open && !reader_above && focused_widget == app.view);
+    assert(app.handle_visible && !app.hotspot_visible);
     assert(!on_reader_area_press(app.reader_area, NULL, &app));
     assert(!on_reader_area_release(app.reader_area, NULL, &app));
 
@@ -505,6 +609,8 @@ static void test_native_menu(void)
     assert(!app.menu_open && evaluations == 0);
     app.loaded = true;
     menu_availability[0] = menu_availability[1] = menu_availability[2] = true;
+    update_native_entry(&app);
+    assert(app.hotspot_visible && !app.handle_visible);
     on_menu_handle(app.menu_handle, &app);
     assert(menu_sensitivity[0] && menu_sensitivity[1] && menu_sensitivity[2]);
     on_menu_action(app.actions[0], &app);
@@ -512,7 +618,7 @@ static void test_native_menu(void)
 
     on_menu_handle(app.menu_handle, &app);
     on_focus_out(app.window, NULL, &app);
-    assert(!app.menu_open && !reader_above);
+    assert(!app.menu_open && !reader_above && !app.hotspot_visible);
     app.loaded = false;
     on_menu_handle(app.menu_handle, &app);
     int old_quits = quits;
@@ -521,12 +627,111 @@ static void test_native_menu(void)
     quits = old_quits;
 }
 
+static ButtonEvent pointer_event(int type, uint32_t time, double x, double y)
+{
+    ButtonEvent event = {0};
+    event.pointer.type = type;
+    event.pointer.time = time;
+    event.pointer.x = x;
+    event.pointer.y = y;
+    event.button = 1;
+    return event;
+}
+
+static void test_hotspot(void)
+{
+    App app = {0};
+    setup_menu_app(&app);
+    app.loaded = true;
+    menu_availability[2] = true;
+    update_native_entry(&app);
+    assert(app.hotspot_visible);
+    forwarded_count = 0;
+    ButtonEvent press = pointer_event(GDK_BUTTON_PRESS, 100, 500, 287);
+    ButtonEvent release = pointer_event(GDK_BUTTON_RELEASE, 150, 500, 287);
+    assert(on_hotspot_press(app.hotspot, &press, &app));
+    assert(on_hotspot_release(app.hotspot, &release, &app));
+    assert(app.menu_open && !app.hotspot_visible && forwarded_count == 0);
+    hide_menu(&app);
+    assert(app.hotspot_visible);
+
+    int before_guard = evaluations;
+    press = pointer_event(GDK_BUTTON_PRESS, 1000, 200, 50);
+    release = pointer_event(GDK_BUTTON_RELEASE, 1600, 200, 50);
+    assert(on_hotspot_press(app.hotspot, &press, &app));
+    assert(!on_hotspot_hold(&app));
+    assert(on_hotspot_release(app.hotspot, &release, &app));
+    assert(!app.menu_open && forwarded_count == 2);
+    assert(forwarded_types[0] == GDK_BUTTON_PRESS && forwarded_types[1] == GDK_BUTTON_RELEASE);
+    assert(evaluations == before_guard + 1 && strstr(executed_script, "addEventListener('click'"));
+
+    forwarded_count = 0;
+    press = pointer_event(GDK_BUTTON_PRESS, 2000, 200, 50);
+    ButtonEvent motion = pointer_event(3, 2050, 250, 400);
+    release = pointer_event(GDK_BUTTON_RELEASE, 2100, 250, 400);
+    assert(on_hotspot_press(app.hotspot, &press, &app));
+    assert(on_hotspot_motion(app.hotspot, &motion.pointer, &app));
+    assert(on_hotspot_release(app.hotspot, &release, &app));
+    assert(!app.menu_open && forwarded_count == 3);
+    assert(forwarded_types[0] == GDK_BUTTON_PRESS && forwarded_types[1] == 3 &&
+           forwarded_types[2] == GDK_BUTTON_RELEASE);
+
+    forwarded_count = 0;
+    press = pointer_event(GDK_BUTTON_PRESS, 3000, 500, 287);
+    release = pointer_event(GDK_BUTTON_RELEASE, 3050, 500, 288);
+    assert(on_hotspot_press(app.hotspot, &press, &app));
+    assert(on_hotspot_release(app.hotspot, &release, &app));
+    assert(!app.menu_open && forwarded_count == 2); /* Outside strict boundary. */
+
+    forwarded_count = 0;
+    press = pointer_event(GDK_BUTTON_PRESS, 4000, 200, 30);
+    release = pointer_event(GDK_BUTTON_RELEASE, 4100, 200, 30);
+    assert(on_hotspot_press(app.hotspot, &press, &app));
+    ++app.document_epoch;
+    assert(on_hotspot_release(app.hotspot, &release, &app));
+    assert(!app.menu_open && forwarded_count == 0);
+    app.original_layout = true;
+    update_native_entry(&app);
+    assert(app.hotspot_visible); /* Restoring the website toolbar does not disable it. */
+
+    /* A newly visible overlay between poll and press receives the tap normally. */
+    forwarded_count = 0;
+    before_guard = evaluations;
+    menu_availability[2] = false;
+    press = pointer_event(GDK_BUTTON_PRESS, 5000, 400, 80);
+    release = pointer_event(GDK_BUTTON_RELEASE, 5050, 400, 80);
+    assert(on_hotspot_press(app.hotspot, &press, &app));
+    assert(on_hotspot_release(app.hotspot, &release, &app));
+    assert(!app.menu_open && forwarded_count == 2 && evaluations == before_guard);
+    assert(!app.hotspot_visible && app.handle_visible);
+
+    /* A state change after an intercepted press never replays into the overlay. */
+    menu_availability[2] = true;
+    update_native_entry(&app);
+    forwarded_count = 0;
+    press = pointer_event(GDK_BUTTON_PRESS, 6000, 400, 80);
+    release = pointer_event(GDK_BUTTON_RELEASE, 6050, 400, 80);
+    assert(on_hotspot_press(app.hotspot, &press, &app));
+    menu_availability[2] = false;
+    assert(on_hotspot_release(app.hotspot, &release, &app));
+    assert(!app.menu_open && forwarded_count == 0 && app.handle_visible);
+
+    size_count = 0;
+    size_reader_layout(&app, 800, 1003);
+    assert(size_count == 4);
+    assert(sized_widgets[0] == app.reader_area && sized_widths[0] == 800 && sized_heights[0] == 1003);
+    assert(sized_widgets[1] == app.hotspot && sized_widths[1] == 800 && sized_heights[1] == 200);
+    assert(sized_widgets[2] == app.menu && sized_heights[2] == MENU_HEIGHT);
+    assert(sized_widgets[3] == app.handle_box && sized_widths[3] == HANDLE_WIDTH);
+}
+
 static void test_document_failure(void)
 {
     App app = {0};
     app.running = true;
     app.view = &main_frame_value;
     app.reader_area = app.view;
+    app.layout = app.view;
     app.menu = &test_widgets[6];
     app.error_panel = &test_widgets[3];
     app.error_retry = &test_widgets[4];
@@ -563,11 +768,13 @@ static void test_document_ready_before_finish(void)
     App app = {0};
     app.view = &main_frame_value;
     app.reader_area = app.view;
+    app.layout = app.view;
     app.menu = &test_widgets[6];
     app.error_panel = &test_widgets[3];
     app.error_retry = &test_widgets[4];
     app.error_compat = &test_widgets[5];
     app.adapter_source = "reader adapter";
+    app.adapter_source_original = "reader adapter original";
     for (size_t i = 0; i < 3; ++i) app.actions[i] = &test_widgets[i];
     view_uri = frame_uri = SITE_URL;
     expected_load = SITE_URL;
@@ -584,11 +791,13 @@ static void test_document_ready_before_finish(void)
     on_load_finish(app.view, &main_frame_value, &app);
     assert(evaluations == 1);
 
+    app.original_layout = true;
     start_site_load(&app);
     document_ready = false;
     view_load_status = WEBKIT_LOAD_FIRST_VISUALLY_NON_EMPTY_LAYOUT;
     on_load_commit(app.view, &main_frame_value, &app);
     assert(app.loaded && app.adapter_injected && !app.load_deadline && evaluations == 2);
+    assert(executed_script == app.adapter_source_original);
 
     start_site_load(&app);
     view_uri = frame_uri = "https://example.org/";
@@ -699,11 +908,14 @@ static void test_pagepress_preference(const char *directory)
 
 static void test_files(const char *app_dir)
 {
-    char *source = read_adapter(app_dir);
+    char *source = read_adapter(app_dir, false);
     assert(source);
-    assert(strstr(source, "window.WereadReader.create(document,{});"));
+    assert(strstr(source, "window.WereadReader.create(document,{originalLayout:false});"));
     assert(strstr(source, "__wereadVoyageReader.refresh();"));
     assert(strstr(source, "location.protocol!=='https:'"));
+    free(source);
+    source = read_adapter(app_dir, true);
+    assert(source && strstr(source, "window.WereadReader.create(document,{originalLayout:true});"));
     free(source);
 
     char directory[] = "/tmp/weread-native-test.XXXXXX";
@@ -790,6 +1002,7 @@ int main(int argc, char **argv)
     test_reader_diagnostic_codes();
     test_whisper_touch_title();
     test_native_menu();
+    test_hotspot();
     test_document_failure();
     test_document_ready_before_finish();
     test_revocation(argv[2], argv[3], argv[4], argv[5]);
