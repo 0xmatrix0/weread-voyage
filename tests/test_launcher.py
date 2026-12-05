@@ -106,7 +106,15 @@ elif name == "lipc-get-prop":
     elif args[1] == "activeAppPid":
         print(active_pid() or 0)
 elif name == "lipc-set-prop":
-    _, prop, value = args
+    if args[0] == "-s":
+        args = args[1:]
+    service, prop, value = args
+    if service == "com.lab126.pillow" and prop == "customDialog":
+        event("quick settings dispatch")
+        put("quick-settings.payload", value)
+        if get("quick-settings.behavior") == "fail":
+            sys.exit(1)
+        sys.exit(0)
     if prop == "start" and value == "app://com.github.wereadvoyage.reader":
         if os.environ.get("MOCK_MESQUITE") == "fail":
             event("mesquite start rejected")
@@ -180,6 +188,9 @@ elif name == "weread-host":
     signal.signal(signal.SIGUSR1, lambda s, f: event("gtk focus"))
     signal.signal(signal.SIGUSR2, lambda s, f: event("gtk power changed"))
     put("host.pid", os.getpid())
+    put("host.mode", args[args.index("--mode") + 1])
+    if "--quick-settings-helper" in args:
+        put("host.quick-settings-helper", args[args.index("--quick-settings-helper") + 1])
     put("host.preference-file", args[args.index("--pagepress-preference-file") + 1])
     event("gtk run " + args[args.index("--input") + 1])
     cookie = Path(args[args.index("--cookie-file") + 1])
@@ -569,6 +580,56 @@ class LauncherTests(unittest.TestCase):
         self.wait_for(lambda: self.events().count("input enable") == 2)
         self.assertTrue(self.session.exists())
         self.assertFalse((self.app / "exit.request").exists())
+        self.run_script("exit.sh")
+        self.completed()
+
+    def invoke_quick_settings(self, width):
+        staged = Path((self.session / "runtime_dir").read_text().strip())
+        environment = {
+            **self.env,
+            "WEREAD_EXTENSION_DIR": str(self.app),
+            "WEREAD_RUNTIME_BIN_DIR": str(staged),
+        }
+        return subprocess.run(
+            ["sh", str(staged / "quick-settings.sh"), width],
+            env=environment, capture_output=True, timeout=12,
+        )
+
+    def test_normal_mode_quick_settings_dispatch_and_failure(self):
+        self.run_script("launch.sh", "normal")
+        self.ready()
+        staged = Path((self.session / "runtime_dir").read_text().strip())
+        helper = Path((self.root / "host.quick-settings-helper").read_text())
+        self.assertEqual((self.root / "host.mode").read_text(), "normal")
+        self.assertEqual(helper.resolve(), (staged / "quick-settings.sh").resolve())
+        self.assertTrue(helper.exists())
+        result = self.invoke_quick_settings("1072")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        outer = json.loads((self.root / "quick-settings.payload").read_text())
+        self.assertEqual(outer["name"], "quick_actions")
+        self.assertIsInstance(outer["clientParams"], str)
+        self.assertEqual(json.loads(outer["clientParams"]), {
+            "show": True, "position": {"x": 0, "y": 0}, "width": 1072,
+        })
+        self.assertNotEqual(self.invoke_quick_settings("1072;bad").returncode, 0)
+        self.assertNotEqual(self.invoke_quick_settings("0100").returncode, 0)
+        self.assertEqual(self.events().count("quick settings dispatch"), 1)
+
+        (self.root / "quick-settings.behavior").write_text("fail")
+        self.assertNotEqual(self.invoke_quick_settings("1072").returncode, 0)
+        self.assertTrue(self.session.exists())
+        self.assertNotIn("gui stop", self.events())
+        self.run_script("exit.sh")
+        self.completed()
+
+    def test_no_framework_omits_and_rejects_quick_settings(self):
+        self.run_script("launch.sh", "no-framework")
+        self.ready()
+        self.assertEqual((self.root / "host.mode").read_text(), "no-framework")
+        self.assertFalse((self.root / "host.quick-settings-helper").exists())
+        self.assertNotEqual(self.invoke_quick_settings("1072").returncode, 0)
+        self.assertNotIn("quick settings dispatch", self.events())
+        self.assertEqual((self.root / "gui").read_text(), "stopped")
         self.run_script("exit.sh")
         self.completed()
 

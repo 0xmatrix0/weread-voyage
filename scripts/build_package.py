@@ -31,6 +31,7 @@ REQUIRED_FILES = (
     "bin/supervisor.sh",
     "bin/watchdog.sh",
     "bin/power-exit.sh",
+    "bin/quick-settings.sh",
     "bin/uninstall.sh",
     "input/pagepress.sh",
     "native/weread-host",

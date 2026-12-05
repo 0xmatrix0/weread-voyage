@@ -124,11 +124,15 @@ start_gtk() {
     write_state backend gtk || return 1
     write_state input_mode "$INPUT_MODE" || return 1
     launch_phase gtk-starting
-    if ! spawn_recorded "$STATE_DIR/reader" "$HOST" --run \
-            --app-dir "$APP_DIR" --cookie-file "$DATA_DIR/cookies.txt" \
-            --input "$HOST_INPUT" --ready-file "$STATE_DIR/host.ready" \
-            --awake-file "$STATE_DIR/pagepress.awake" \
-            --pagepress-preference-file "$STATE_DIR/pagepress.preference" >/dev/null 2>&1; then
+    set -- "$HOST" --run --mode "$mode" \
+        --app-dir "$APP_DIR" --cookie-file "$DATA_DIR/cookies.txt" \
+        --input "$HOST_INPUT" --ready-file "$STATE_DIR/host.ready" \
+        --awake-file "$STATE_DIR/pagepress.awake" \
+        --pagepress-preference-file "$STATE_DIR/pagepress.preference"
+    if [ "$mode" = normal ] && [ -x "$BIN_DIR/quick-settings.sh" ]; then
+        set -- "$@" --quick-settings-helper "$BIN_DIR/quick-settings.sh"
+    fi
+    if ! spawn_recorded "$STATE_DIR/reader" "$@" >/dev/null 2>&1; then
         write_state fallback gtk-spawn-failed
         publish_launch_status
         return 1

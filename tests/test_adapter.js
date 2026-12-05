@@ -245,12 +245,16 @@ function assertControls(controlMap, value) {
     }
 }
 
-test("hides only verified tools without changing the original reading layout", () => {
+test("keeps official controls by default and hides only verified tools after explicit request", () => {
     const {adapter, region, toolbar, controls, document} = fixture();
     const bounds = region.getBoundingClientRect();
     const barBounds = toolbar.getBoundingClientRect();
     const originalStyle = {...region.style.values};
-    assert.equal(adapter.refresh().reason, "toolbar-folded");
+    assert.equal(adapter.refresh().reason, "toolbar-shown");
+    assert.equal(adapter.isOriginalLayout(), true);
+    assertControls(controls, "visible");
+    assert.equal(adapter.turnPage("next"), true);
+    assert.equal(adapter.hideToolbar(), true);
     assert.equal(adapter.isReading(), true);
     assert.equal(adapter.isToolbarShown(), false);
     assertControls(controls, "hidden");
@@ -262,7 +266,7 @@ test("hides only verified tools without changing the original reading layout", (
     assert.equal(adapter.turnPage("next"), true);
     assert.equal(adapter.bookshelf(), true);
     assert.equal(adapter.contents(), true);
-    assert.equal(controls.next.clicks, 1);
+    assert.equal(controls.next.clicks, 2);
     assert.equal(controls.bookshelf.clicks, 1);
     assert.equal(controls.contents.clicks, 1);
     adapter.dispose();
@@ -272,9 +276,10 @@ test("hides only verified tools without changing the original reading layout", (
     assert.equal(adapter.turnPage("next"), false);
 });
 
-test("More pins the original layout while PagePress continues to turn pages", () => {
+test("explicit restoration keeps the original layout while PagePress continues to turn pages", () => {
     const {adapter, region, controls, document, advance} = fixture();
     adapter.refresh();
+    assert.equal(adapter.hideToolbar(), true);
     assert.equal(adapter.showToolbar(), true);
     assert.equal(adapter.isOriginalLayout(), true);
     assert.equal(adapter.isToolbarShown(), true);
@@ -303,9 +308,11 @@ test("preserves the entire official toolbar when a matched group mixes a drawing
     line.textContent = "合成文档中的一行文字";
     const first = adapter.refresh();
     assert.equal(first.recognized, true);
-    assert.equal(first.reason, "layout-unconfirmed");
+    assert.equal(first.reason, "toolbar-shown");
     assert.equal(first.toolbarVisible, true);
     assert.equal(first.canPageTurn, true);
+    assert.equal(adapter.hideToolbar(), false);
+    assert.equal(adapter.isOriginalLayout(), true);
     assertControls(controls, "visible");
     assert.equal(visibility(canvas), "visible");
     assert.equal(visibility(line), "visible");
@@ -322,7 +329,8 @@ test("hides only complete anonymous control slots and preserves their hit-test g
     const state = adapter.refresh();
     assert.equal(state.recognition, "geometry");
     assert.equal(state.matchedControls, 5);
-    assert.equal(state.reason, "toolbar-folded");
+    assert.equal(state.reason, "toolbar-shown");
+    assert.equal(adapter.hideToolbar(), true);
     assertControls(controls, "hidden");
     for (const control of Object.values(controls)) {
         assert.equal(control.parentNode.style.getPropertyValue("visibility"), "hidden");
@@ -347,7 +355,9 @@ test("hides only complete anonymous control slots and preserves their hit-test g
 test("visibility overrides in tool descendants make visual hiding unsafe", () => {
     const {adapter, controls} = fixture("static", true);
     controls.next.style.setProperty("visibility", "visible", "important");
-    assert.equal(adapter.refresh().reason, "layout-unconfirmed");
+    assert.equal(adapter.refresh().reason, "toolbar-shown");
+    assert.equal(adapter.hideToolbar(), false);
+    assert.equal(adapter.isOriginalLayout(), true);
     assertControls(controls, "visible");
     assert.equal(adapter.canTurnPage(), true);
     assert.equal(adapter.turnPage("next"), true);
@@ -411,6 +421,7 @@ test("original-layout preference survives replaced controls and routes", () => {
     const {adapter, toolbar, controls, document} = fixture();
     controls.previous.style.setProperty("visibility", "visible", "important");
     adapter.refresh();
+    assert.equal(adapter.hideToolbar(), true);
     assert.equal(visibility(controls.previous), "hidden");
     assert.equal(adapter.restoreOriginalLayout(), true);
     assert.equal(controls.previous.style.getPropertyValue("visibility"), "visible");
@@ -437,6 +448,8 @@ test("official layout can be selected at initialization and restored over active
     assert.equal(adapter.hideToolbar(), true);
     assertControls(controls, "hidden");
     const modal = document.body.append(new Element(document, "div", {role: "dialog"}));
+    adapter.refresh();
+    assert.equal(adapter.isOriginalLayout(), true);
     assert.equal(adapter.restoreOriginalLayout(), true);
     assertControls(controls, "visible");
     assert.equal(adapter.hasOverlay(), true);
@@ -476,13 +489,56 @@ test("protects disabled navigation, editing, selection and modal interactions in
 
 test("restores former hidden control styles when the website changes its subtree", () => {
     const {adapter, toolbar, controls, document} = fixture("anchored", true);
-    assert.equal(adapter.refresh().reason, "toolbar-folded");
+    assert.equal(adapter.refresh().reason, "toolbar-shown");
+    assert.equal(adapter.hideToolbar(), true);
     const draw = controls.next.parentNode.append(new Element(document, "canvas", {}, [305, 975, 380, 1012]));
     const state = adapter.refresh();
-    assert.equal(state.reason, "layout-unconfirmed");
+    assert.equal(state.reason, "toolbar-shown");
+    assert.equal(adapter.isOriginalLayout(), true);
     assertControls(controls, "visible");
     assert.equal(visibility(draw), "visible");
     assert.equal(adapter.turnPage("next"), true);
+    assert.equal(toolbar.style.getPropertyValue("visibility"), "");
+});
+
+test("website-hidden controls stay hidden and later reappear only when the site chooses", () => {
+    const {adapter, toolbar, controls, document, advance} = fixture();
+    assert.equal(adapter.refresh().reason, "toolbar-shown");
+    toolbar.style.setProperty("display", "none");
+    assert.equal(adapter.refresh().recognized, false);
+    assert.equal(adapter.restoreOriginalLayout(), true);
+    assert.equal(toolbar.style.getPropertyValue("display"), "none");
+    assert.equal(adapter.hideToolbar(), false);
+    advance(2000);
+    adapter.refresh();
+    assert.equal(toolbar.style.getPropertyValue("display"), "none");
+    assert.equal(adapter.turnPage("next"), false);
+    toolbar.style.removeProperty("display");
+    advance(2000);
+    assert.equal(adapter.refresh().reason, "toolbar-shown");
+    assertControls(controls, "visible");
+    assert.equal(adapter.turnPage("next"), true);
+    assert.equal(document.resizeEvents, 0);
+});
+
+test("explicit visual hide is not replayed after a route change or a panel", () => {
+    const {adapter, toolbar, controls, document, advance} = fixture("anchored", true);
+    assert.equal(adapter.hideToolbar(), true);
+    assertControls(controls, "hidden");
+    const panel = document.body.append(new Element(document, "div", {role: "dialog"}));
+    adapter.refresh();
+    assert.equal(adapter.isOriginalLayout(), true);
+    assertControls(controls, "visible");
+    document.body.remove(panel);
+    advance(2000);
+    assert.equal(adapter.refresh().reason, "toolbar-shown");
+    assert.equal(adapter.turnPage("previous"), true);
+    assertControls(controls, "visible");
+    assert.equal(adapter.hideToolbar(), true);
+    document.location.href = "https://weread.qq.com/reader/test-b";
+    assert.equal(adapter.refresh().reason, "toolbar-shown");
+    assert.equal(adapter.isOriginalLayout(), true);
+    assertControls(controls, "visible");
     assert.equal(toolbar.style.getPropertyValue("visibility"), "");
 });
 
@@ -494,9 +550,12 @@ test("polling reuses discovered toolbar nodes and checks for new ambiguous contr
         advance(200);
         adapter.refresh();
     }
+    assert.equal(adapter.turnPage("next"), true);
+    advance(2000);
+    adapter.refresh();
     assert.equal(document.discoveryQueries, queries);
     toolbar.append(new Element(document, "button", {title: "目录"}, [600, 974, 700, 1024]));
-    advance(1000);
+    advance(1600);
     const state = adapter.refresh();
     assert.equal(state.recognized, true);
     assert.equal(state.canContents, false);

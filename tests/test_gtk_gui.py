@@ -171,8 +171,8 @@ def start_display(stack, width, height):
             os.close(writer)
 
 
-def screen_pixel(display, x, y):
-    """Sample the actual 24-bit Xvfb framebuffer, including native overlays."""
+def screen_region(display, x, y, width, height):
+    """Read the actual 24-bit Xvfb framebuffer, including native overlays."""
     x11 = CDLL(find_library("X11"))
     x11.XOpenDisplay.argtypes = [c_char_p]
     x11.XOpenDisplay.restype = c_void_p
@@ -189,15 +189,20 @@ def screen_pixel(display, x, y):
         raise RuntimeError("Cannot open the X11 test display")
     try:
         image = x11.XGetImage(connection, x11.XDefaultRootWindow(connection), x, y,
-                             1, 1, c_ulong(-1).value, 2)
+                             width, height, c_ulong(-1).value, 2)
         if not image:
             raise RuntimeError("Cannot sample the X11 framebuffer")
         try:
-            return x11.XGetPixel(image, 0, 0) & 0xFFFFFF
+            return tuple(x11.XGetPixel(image, col, row) & 0xFFFFFF
+                         for row in range(height) for col in range(width))
         finally:
             x11.XDestroyImage(image)
     finally:
         x11.XCloseDisplay(connection)
+
+
+def screen_pixel(display, x, y):
+    return screen_region(display, x, y, 1, 1)[0]
 
 
 @unittest.skipUnless(os.environ.get("WEREAD_GTK_GUI_TEST") == "1", "optional GTK GUI test")
@@ -218,6 +223,7 @@ class GtkGuiTest(unittest.TestCase):
                 "cc", "-D_FILE_OFFSET_BITS=64", "-std=gnu99", "-Wall", "-Wextra", "-Werror",
                 "-O2", str(ROOT / "native/weread_host.c"), str(ROOT / "native/fsr_input.c"),
                 str(ROOT / "native/frontlight.c"),
+                str(ROOT / "native/frontlight_async.c"),
                 "-o", str(host), "-ldl", "-pthread",
             )
             light_library = directory / "liblipc.so.1"
@@ -234,9 +240,11 @@ class GtkGuiTest(unittest.TestCase):
 
             # The non-divisible height tests the integer 20% boundary. Its toolbar
             # includes a canvas that the adapter must preserve with its real controls.
-            for width, height, mixed, fake_lipc in ((1080, 1440, False, True),
-                                                   (800, 1003, True, True),
-                                                   (600, 900, False, False)):
+            for width, height, mixed, fake_lipc, quick_result in (
+                (1080, 1440, False, True, None),
+                (800, 1003, True, True, 0),
+                (600, 900, False, False, 1),
+            ):
                 with self.subTest(width=width, height=height, mixed=mixed,
                                   fake_lipc=fake_lipc), ExitStack() as case_stack:
                     events.clear()
@@ -249,15 +257,18 @@ class GtkGuiTest(unittest.TestCase):
                                            timeout=15)
                     self.assertEqual(probe.returncode, 0, probe.stderr.decode())
                     self.exercise_window(host, case_env, case_dir, events, case_stack,
-                                         width, height, mixed, light_library if fake_lipc else None)
+                                         width, height, mixed, light_library if fake_lipc else None,
+                                         quick_result)
 
     def exercise_window(self, host, env, directory, events, stack, width, height, mixed,
-                        light_library):
+                        light_library, quick_result):
         light_state = directory / "light-level"
         light_operations = directory / "light-operations"
         fail_read = directory / "light-fail-read"
         fail_write = directory / "light-fail-write"
         fail_readback = directory / "light-fail-readback"
+        hold_read = directory / "light-hold-read"
+        hold_write = directory / "light-hold-write"
         if light_library:
             light_state.write_text("12\n")
             env.update({
@@ -267,9 +278,30 @@ class GtkGuiTest(unittest.TestCase):
                 "WEREAD_TEST_LIGHT_FAIL_READ": str(fail_read),
                 "WEREAD_TEST_LIGHT_FAIL_WRITE": str(fail_write),
                 "WEREAD_TEST_LIGHT_FAIL_READBACK": str(fail_readback),
+                "WEREAD_TEST_LIGHT_HOLD_READ": str(hold_read),
+                "WEREAD_TEST_LIGHT_HOLD_WRITE": str(hold_write),
             })
         else:
             env.pop("LD_LIBRARY_PATH", None)
+        quick_calls = directory / "quick-calls"
+        quick_dispatches = directory / "quick-dispatches"
+        quick_hold = directory / "quick-hold"
+        launch_options = ["--mode", "no-framework" if quick_result is None else "normal"]
+        if quick_result is not None:
+            helper = directory / "quick-settings-helper.sh"
+            helper.write_text(
+                '#!/bin/sh\nprintf "%s\\n" "$1" >> "$WEREAD_TEST_QUICK_CALLS"\n'
+                'while [ -e "$WEREAD_TEST_QUICK_HOLD" ]; do sleep 0.05; done\n'
+                'printf "%s\\n" "$1" >> "$WEREAD_TEST_QUICK_DISPATCHES"\n'
+                'exit "$WEREAD_TEST_QUICK_RESULT"\n'
+            )
+            env.update({
+                "WEREAD_TEST_QUICK_CALLS": str(quick_calls),
+                "WEREAD_TEST_QUICK_RESULT": str(quick_result),
+                "WEREAD_TEST_QUICK_HOLD": str(quick_hold),
+                "WEREAD_TEST_QUICK_DISPATCHES": str(quick_dispatches),
+            })
+            launch_options.extend(["--quick-settings-helper", str(helper)])
         app = directory / "app"
         (app / "waf").mkdir(parents=True)
         shutil.copyfile(
@@ -286,7 +318,7 @@ class GtkGuiTest(unittest.TestCase):
         process = subprocess.Popen(
             [str(host), "--run", "--app-dir", str(app), "--cookie-file",
              str(directory / "cookies"), "--ready-file", str(ready),
-             "--awake-file", str(awake), "--input", "adapter"],
+             "--awake-file", str(awake), "--input", "adapter", *launch_options],
             env=env, stdout=subprocess.DEVNULL, stderr=stderr,
         )
         stack.callback(stop_process, process)
@@ -341,51 +373,72 @@ class GtkGuiTest(unittest.TestCase):
         def menu_cell(index):
             click(width * (2 * index + 1) // 12, 32)
 
-        light_button_width = width * 15 // 100
-        slider_start = 2 * light_button_width
-        slider_width = width - 4 * light_button_width
-
-        def light_button(action):
+        def light_button(action, y=None):
             positions = {
-                "back": light_button_width // 2,
-                "minus": light_button_width + light_button_width // 2,
-                "plus": width - 2 * light_button_width + light_button_width // 2,
-                "exit": width - light_button_width // 2,
+                "back": (width // 10, 32),
+                "minus": (width // 4, 180),
+                "plus": (width * 3 // 4, 180),
+                "exit": (width * 9 // 10, 32),
             }
-            click(positions[action], 32)
+            x, center_y = positions[action]
+            click(x, center_y if y is None else y)
 
         def slider_x(numerator, denominator):
-            return slider_start + max(1, min(slider_width - 2,
-                                             slider_width * numerator // denominator))
+            return 32 + (width - 65) * numerator // denominator
 
-        def light_status(expected):
+        def slider_tap(numerator, denominator, y=104):
+            click(slider_x(numerator, denominator), y)
+
+        def light_statuses():
+            return [line for line in logs().splitlines()
+                    if "brightness level=" in line or "brightness unavailable" in line]
+
+        def light_status(expected, after=0):
             target = "brightness unavailable" if expected is None else f"brightness level={expected}"
-            status = [line for line in logs().splitlines()
-                      if "brightness level=" in line or "brightness unavailable" in line]
-            return bool(status) and status[-1].endswith(target)
+            status = light_statuses()
+            return len(status) > after and status[-1].endswith(target)
 
-        def wait_light(expected):
-            wait_for(lambda: light_status(expected), f"Brightness status did not become {expected}")
+        def wait_light(expected, after=0):
+            wait_for(lambda: light_status(expected, after),
+                     f"Brightness status did not become {expected}")
 
-        def open_light(expected):
+        def open_light_panel(timeout=12, wait_native_result=True):
             previous = logs().count("brightness opened")
+            quick_before = quick_calls.read_text().splitlines() if quick_calls.exists() else []
+            quick_status = ("brightness native-request=accepted" if quick_result == 0 else
+                            "brightness native-request=unavailable")
+            quick_log_before = logs().count(quick_status)
             menu_cell(4)
             wait_for(lambda: logs().count("brightness opened") == previous + 1,
-                     "Brightness submenu was unreachable")
-            wait_light(expected)
+                     "Brightness submenu was unreachable", timeout=timeout)
             self.assertTrue(title_flags(wt_off))
+            if quick_result is not None:
+                wait_for(lambda: quick_calls.exists() and
+                         quick_calls.read_text().splitlines() == [*quick_before, str(width)],
+                         "Native quick-settings helper did not receive the actual viewport width",
+                         timeout=timeout)
+                if wait_native_result:
+                    wait_for(lambda: logs().count(quick_status) == quick_log_before + 1,
+                             "Native quick-settings result was not reported", timeout=timeout)
 
-        def back_light():
+        def open_light(expected, wait_native_result=True):
+            previous = len(light_statuses())
+            open_light_panel(wait_native_result=wait_native_result)
+            wait_light(expected, previous)
+
+        def back_light(timeout=12):
             previous = logs().count("brightness back")
             light_button("back")
             wait_for(lambda: logs().count("brightness back") == previous + 1,
-                     "Could not return from the brightness submenu")
+                     "Could not return from the brightness submenu", timeout=timeout)
 
-        def writes():
+        def operations():
             if not light_operations.exists():
                 return []
-            return [line for line in light_operations.read_text().splitlines()
-                    if line.startswith(("set ", "set-error "))]
+            return light_operations.read_text().splitlines()
+
+        def writes():
+            return [line for line in operations() if line.startswith(("set ", "set-error "))]
 
         def level():
             return int(light_state.read_text())
@@ -403,6 +456,7 @@ class GtkGuiTest(unittest.TestCase):
             action()
             wait_write(previous, expected)
             wait_light(expected)
+            wait_track(expected)
 
         def no_light_write(action):
             before = writes()
@@ -415,6 +469,37 @@ class GtkGuiTest(unittest.TestCase):
                     if "brightness " in line and
                     ("result=unavailable" in line or "result=different" in line
                      or "result=failed" in line)]
+
+        def ui_pixel(x, y):
+            return screen_pixel(env["DISPLAY"], offset_x + x, offset_y + y)
+
+        def track_matches(current):
+            marker = 32 + ((width - 65) * current + 12) // 24
+            samples = [(marker, 0x000000), (marker - 8, 0xFFFFFF)]
+            if not all(ui_pixel(x, 83) == color for x, color in samples):
+                return False
+            if ui_pixel(marker, 86) != 0xFFFFFF or ui_pixel(marker - 4, 86) != 0x000000:
+                return False
+            samples = []
+            if current > 0:
+                samples.append((slider_x(current, 48), 0x000000))
+            if current < 24:
+                samples.append((slider_x(current + 24, 48), 0xFFFFFF))
+            return all(ui_pixel(x, 104) == color for x, color in samples)
+
+        def wait_track(current, timeout=12):
+            wait_for(lambda: track_matches(current),
+                     f"Actual drawing did not show the filled track for {current}", timeout=timeout)
+            self.assertEqual(ui_pixel(width // 3, 90), 0x000000, "Track outline was not drawn")
+            self.assertEqual(ui_pixel(width // 3, 117), 0x000000, "Track outline was not drawn")
+
+        def label_pixels():
+            pixels = screen_region(env["DISPLAY"], offset_x + width // 5 + 12, offset_y + 8,
+                                   width * 3 // 5 - 24, 48)
+            dark = bytes(max(color >> 16 & 255, color >> 8 & 255, color & 255) < 80
+                         for color in pixels)
+            self.assertGreater(sum(dark), 20, "Current brightness label was not visibly painted")
+            return dark
 
         def title_flags(suffix):
             return xdotool("getwindowname", window).strip().endswith(suffix)
@@ -488,7 +573,7 @@ class GtkGuiTest(unittest.TestCase):
             open_light(None)
             light_button("minus")
             light_button("plus")
-            click(slider_x(1, 2), 32)
+            slider_tap(1, 2)
             back_light()
             open_light(None)
             self.assertNotIn("state-shelf", names())
@@ -506,7 +591,7 @@ class GtkGuiTest(unittest.TestCase):
                  "Shelf-to-reader transition did not work")
         wait_reader()
         self.assertIn("reader discovery reason=", logs())
-        wait_toolbar("vvvvv" if mixed else "hhhhh")
+        wait_toolbar("vvvvv")
         initial_layout = json.loads(records("initial-layout:")[0])
         self.assertEqual(initial_layout["viewport"], [width, height])
         self.assertEqual(initial_layout["book"], [0, 0, width, height])
@@ -521,14 +606,14 @@ class GtkGuiTest(unittest.TestCase):
         if mixed:
             self.assertEqual(initial_layout["mixed"]["style"][2], "visible")
 
-        def assert_layout_and_pixels():
+        def assert_layout_and_pixels(overlay_height=0):
             time.sleep(0.25)
             self.assertEqual([json.loads(item) for item in records("layout:")], [initial_layout],
                              "Adapter or menu changed the website's original page geometry")
             self.assertEqual(len(records("resize:")), resize_count,
                              "Login/shelf/reader/menu caused a WebView resize event")
             self.assertEqual(screen_pixel(env["DISPLAY"], offset_x + width - 40,
-                                          offset_y + height // 10), 0x507FA4,
+                                          offset_y + max(height // 10, overlay_height + 10)), 0x507FA4,
                              "Invisible hot zone covered the visible canvas")
             self.assertEqual(screen_pixel(env["DISPLAY"], offset_x + width - 12,
                                           offset_y + height - 60 - 12), 0x000000,
@@ -541,30 +626,106 @@ class GtkGuiTest(unittest.TestCase):
         before_page = records("page-")
         before_turns = names().count("page-turn")
         open_menu()
+        hold_read.touch()
+        open_light_panel(timeout=2)
+        wait_for(lambda: "get-blocked 0" in operations(), "Slow frontlight read did not start",
+                 timeout=2)
+        self.assertIn("brightness read queued", logs())
+        wait_for(lambda: ui_pixel(width // 3, 90) == 0,
+                 "Brightness panel was not painted while reading", timeout=2)
+        self.assertEqual(writes(), [])
+        self.assertEqual(level(), 12)
+        loading_label = label_pixels()
+        assert_layout_and_pixels(overlay_height=216)
+        back_light(timeout=2)
+        hold_read.unlink()
+        wait_for(lambda: "get 12" in operations(), "Slow read did not complete")
         open_light(12)
-        assert_layout_and_pixels()
+        wait_track(12)
+        confirmed12 = label_pixels()
+        self.assertNotEqual(loading_label, confirmed12, "Loading feedback was not visibly distinct")
+        assert_layout_and_pixels(overlay_height=216)
+
+        # The GUI previews the latest target while a powerd write is blocked.
+        hold_write.touch()
+        previous = len(writes())
+        slider_tap(3, 4)
+        wait_for(lambda: "set-blocked 18" in operations(), "Slow frontlight write did not start",
+                 timeout=2)
+        wait_track(18, timeout=2)
+        pending18 = label_pixels()
+        self.assertEqual(level(), 12)
+        self.assertEqual(len(writes()), previous)
+        self.assertNotEqual(pending18, confirmed12, "Pending target was not visibly distinct")
+        slider_tap(1, 4)
+        wait_track(6, timeout=2)
+        pending6 = label_pixels()
+        self.assertNotEqual(pending6, pending18, "Latest target label did not visibly update")
+        slider_tap(1, 2)
+        wait_track(12, timeout=2)
+        self.assertNotEqual(label_pixels(), pending6)
+        self.assertEqual(level(), 12)
+        self.assertEqual(len(writes()), previous)
+        # Back stays responsive and preserves the last released slider target.
+        back_light(timeout=2)
+        hold_write.unlink()
+        wait_for(lambda: writes()[previous:] == ["set 18", "set 12"],
+                 "Queued slider targets did not coalesce or survive returning")
+        open_light(12)
+        wait_track(12)
+        assert_layout_and_pixels(overlay_height=216)
+
+        if quick_result == 0:
+            # A delayed native panel must not appear after the user chooses the local slider.
+            back_light()
+            quick_hold.touch()
+            dispatched_before = quick_dispatches.read_text().splitlines()
+            open_light(12, wait_native_result=False)
+            self.assertEqual(quick_dispatches.read_text().splitlines(), dispatched_before)
+            cancelled = logs().count("brightness native-request=cancelled")
+            previous = len(writes())
+            xdotool("mousemove", str(offset_x + slider_x(3, 4)), str(offset_y + 104),
+                    "mousedown", "1")
+            wait_for(lambda: logs().count("brightness native-request=cancelled") == cancelled + 1,
+                     "Local slider press did not cancel a pending native request", timeout=2)
+            self.assertEqual(len(writes()), previous)
+            quick_hold.unlink()
+            time.sleep(0.5)
+            self.assertEqual(quick_dispatches.read_text().splitlines(), dispatched_before,
+                             "Cancelled native helper dispatched late")
+            xdotool("mouseup", "1")
+            wait_write(previous, 18)
+            wait_light(18)
+            wait_track(18)
+            set_light(lambda: slider_tap(1, 2), 12)
+
         no_turn("Page_Down", "next")
-        set_light(lambda: light_button("plus"), 13)
-        set_light(lambda: light_button("minus"), 12)
-        set_light(lambda: click(slider_x(1, 4), 32), 6)
-        set_light(lambda: click(slider_x(3, 4), 32), 18)
-        no_light_write(lambda: click(slider_x(3, 4), 32))
+        set_light(lambda: light_button("plus", 146), 13)
+        set_light(lambda: light_button("minus", 214), 12)
+        no_light_write(lambda: slider_tap(1, 4, 63))
+        set_light(lambda: slider_tap(1, 4, 65), 6)
+        label6 = label_pixels()
+        set_light(lambda: slider_tap(3, 4, 142), 18)
+        label18 = label_pixels()
+        self.assertNotEqual(label6, label18, "Confirmed numeric level did not visibly update")
+        no_light_write(lambda: slider_tap(3, 4))
 
         previous = len(writes())
-        xdotool("mousemove", str(offset_x + slider_x(1, 4)), str(offset_y + 32),
+        xdotool("mousemove", str(offset_x + slider_x(1, 4)), str(offset_y + 104),
                 "mousedown", "1")
         time.sleep(0.25)
         self.assertEqual(len(writes()), previous, "Slider press wrote before release")
-        xdotool("mousemove", str(offset_x + slider_x(1, 2)), str(offset_y + 32))
+        xdotool("mousemove", str(offset_x + slider_x(1, 2)), str(offset_y + 104))
         time.sleep(0.25)
         self.assertEqual(len(writes()), previous, "Slider drag wrote before release")
         xdotool("mouseup", "1")
         wait_write(previous, 12)
         wait_light(12)
+        wait_track(12)
 
-        set_light(lambda: click(slider_x(0, 1), 32), 0)
+        set_light(lambda: slider_tap(0, 1), 0)
         no_light_write(lambda: light_button("minus"))
-        set_light(lambda: click(slider_x(1, 1), 32), 24)
+        set_light(lambda: slider_tap(1, 1), 24)
         no_light_write(lambda: light_button("plus"))
         back_light()
         light_state.write_text("10\n")
@@ -586,7 +747,7 @@ class GtkGuiTest(unittest.TestCase):
         fail_readback.touch()
         previous = len(writes())
         failures = len(light_failures())
-        click(slider_x(3, 4), 32)
+        slider_tap(3, 4)
         wait_write(previous, 18)
         wait_for(lambda: len(light_failures()) == failures + 1,
                  "Brightness readback failure was not reported")
@@ -601,11 +762,11 @@ class GtkGuiTest(unittest.TestCase):
         fail_read.touch()
         open_light(None)
         no_light_write(lambda: light_button("plus"))
-        no_light_write(lambda: click(slider_x(1, 2), 32))
+        no_light_write(lambda: slider_tap(1, 2))
         fail_read.unlink()
         back_light()
         open_light(18)
-        assert_layout_and_pixels()
+        assert_layout_and_pixels(overlay_height=216)
         outside_close(width // 2, height // 2)
         wait_reader()
         self.assertEqual(records("page-"), before_page, "Brightness menu leaked taps to reading page")
@@ -688,28 +849,33 @@ class GtkGuiTest(unittest.TestCase):
         self.assertIn("input x11-mapped direction=next", logs())
         self.assertIn("input x11-mapped direction=previous", logs())
 
-        # More restores the website controls, but keeps original geometry and mapped PagePress.
+        # Original controls stay visible by default. Hiding is a single explicit action.
+        self.assertEqual(toolbar_state(), "vvvvv")
         open_menu()
         menu_cell(3)
-        wait_for(lambda: "action more result=accepted" in logs(), "More action was unavailable")
-        wait_toolbar("vvvvv")
-        wait_reader()
+        if not mixed:
+            wait_for(lambda: "action hide-toolbar result=accepted" in logs(),
+                     "Explicit toolbar hiding was unavailable")
+            wait_toolbar("hhhhh")
+            wait_reader()
+            page_turn("Page_Down", "next")
+            page_turn("Page_Up", "previous")
+            assert_layout_and_pixels()
+            open_menu()
+            menu_cell(3)
+            wait_for(lambda: "action restore-toolbar result=accepted" in logs(),
+                     "Toolbar restoration was unavailable")
+            wait_toolbar("vvvvv")
+            wait_reader()
+        else:
+            wait_for(lambda: "action hide-toolbar result=unavailable" in logs(),
+                     "Mixed drawing content did not reject hiding")
+            wait_reader()
+            wait_toolbar("vvvvv")
         page_turn("Page_Down", "next")
         page_turn("Page_Up", "previous")
         self.assertEqual(toolbar_state(), "vvvvv", "Mapped page turn hid the original toolbar")
         assert_layout_and_pixels()
-
-        if not mixed:
-            # The same invisible entry can toggle back to hiding without page reflow.
-            open_menu()
-            menu_cell(3)
-            wait_toolbar("hhhhh")
-            wait_reader()
-            assert_layout_and_pixels()
-            open_menu()
-            menu_cell(3)
-            wait_toolbar("vvvvv")
-            wait_reader()
 
         click(width // 2, height - 30)
         wait_for(lambda: names().count("control-font") == 1 and title_flags(wt_off),
@@ -717,8 +883,8 @@ class GtkGuiTest(unittest.TestCase):
         no_turn("Page_Down", "next")
         open_menu(compact=True)
         controls = [line for line in logs().splitlines() if "menu controls " in line]
-        self.assertIn("bookshelf=0 contents=0 more=1", controls[-1],
-                      "Modal must pause page actions while retaining layout recovery")
+        self.assertIn("bookshelf=0 contents=0 toolbar=0", controls[-1],
+                      "Modal must pause page actions")
         # Dismissing the native menu must not dismiss the website's own dialog.
         outside_close(width // 2, height // 2)
         self.assertNotIn("modal-dismissed", names())
@@ -737,9 +903,23 @@ class GtkGuiTest(unittest.TestCase):
                          "Resource diagnostic leaked the request path")
 
         open_menu()
-        menu_cell(5)
-        self.assertEqual(process.wait(timeout=5), 0, logs())
+        if not mixed:
+            # Exiting the process remains immediate even when a getter is blocked.
+            hold_read.touch()
+            blocked = operations().count("get-blocked 0")
+            open_light_panel(timeout=2)
+            wait_for(lambda: operations().count("get-blocked 0") == blocked + 1,
+                     "Blocked getter did not begin before exit", timeout=2)
+            light_button("exit")
+            self.assertEqual(process.wait(timeout=2), 0, logs())
+            hold_read.unlink()
+        else:
+            menu_cell(5)
+            self.assertEqual(process.wait(timeout=5), 0, logs())
         self.assertIn("menu exit clicked", logs())
+        if quick_result is None:
+            self.assertFalse(quick_calls.exists())
+            self.assertNotIn("brightness native-request=", logs())
         print(f"GTK viewport {width}x{height}; 20% boundary {boundary}; mixed={mixed}; brightness passed")
 
 

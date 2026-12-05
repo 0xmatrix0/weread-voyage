@@ -30,6 +30,7 @@
     };
     var actions = ["bookshelf", "contents", "previous", "next", "font", "notes", "highlights"];
     var discoveryInterval = 1500;
+    var fullDiscoveryInterval = 10000;
     var visualMarker = "data-weread-voyage-visual";
     var adapterSequence = 0;
 
@@ -580,11 +581,8 @@
         var patches = [];
         var markerPrefix = String(Date.now()) + "-" + (++adapterSequence) + "-";
         var markerRevision = 0;
-        // This is a user preference for the whole adapter session, independent
-        // of whether the current page's controls can safely be hidden.
-        var originalLayout = options.originalLayout === true;
-        var failedBar = null;
         var lastDiscovery = null;
+        var lastFullDiscovery = null;
         var reason = "unrecognized-toolbar";
         var priorStatus = "";
         var refreshing = false;
@@ -671,7 +669,6 @@
         }
 
         function hideControls(bar) {
-            failedBar = bar;
             var targets = visualTargets(bar, controls);
             if (!targets) {
                 return false;
@@ -712,7 +709,6 @@
                 return false;
             }
             hiddenBar = bar;
-            failedBar = null;
             return true;
         }
 
@@ -720,7 +716,7 @@
             var state = {
                 recognized: !!toolbar,
                 toolbarVisible: !!toolbar && !hiddenBar && visible(toolbar),
-                originalLayout: originalLayout,
+                originalLayout: !hiddenBar,
                 reason: reason,
                 recognition: recognition,
                 matchedControls: controls ? controlCount(controls) : scanSummary.matchedControls,
@@ -763,7 +759,7 @@
             return {bar: toolbar, bounds: bounds, controls: controls, source: recognition};
         }
 
-        function refresh(force) {
+        function refresh(force, checkControls) {
             if (disposed || refreshing) {
                 return status();
             }
@@ -775,8 +771,8 @@
                     toolbar = null;
                     controls = null;
                     recognition = "none";
-                    failedBar = null;
                     lastDiscovery = null;
+                    lastFullDiscovery = null;
                     route = currentRoute;
                 } else if (hiddenBar && !stillHidden()) {
                     restore();
@@ -784,10 +780,24 @@
                 }
                 var now = Date.now();
                 var candidate = cachedToolbar();
-                var discovering = force === true || lastDiscovery === null ||
-                    now - lastDiscovery >= discoveryInterval || (!!toolbar && !candidate);
+                var due = lastDiscovery === null || now - lastDiscovery >= discoveryInterval;
+                var discovering = force === true || lastFullDiscovery === null ||
+                    now - lastFullDiscovery >= fullDiscoveryInterval ||
+                    (!!toolbar && !candidate) || (!candidate && due);
+                // Normally the site's own toolbar stays in place. Validate its
+                // small control group instead of probing the page every turn.
+                if (!discovering && candidate && (due || checkControls === true)) {
+                    lastDiscovery = now;
+                    var verified = findControls(candidate.bar, patches);
+                    if (verified && controlCount(verified) >= 2 && readingGroup(verified)) {
+                        candidate.controls = verified;
+                    } else {
+                        discovering = true;
+                    }
+                }
                 if (discovering) {
                     lastDiscovery = now;
+                    lastFullDiscovery = now;
                     candidate = findToolbar(document, hiddenBar, patches, scanSummary);
                 }
                 if (hiddenBar && (!candidate || hiddenBar !== candidate.bar)) {
@@ -802,33 +812,26 @@
                     reason = "unrecognized-toolbar";
                     return status();
                 }
-                if (toolbar !== candidate.bar) {
-                    failedBar = null;
-                }
                 toolbar = candidate.bar;
                 controls = candidate.controls;
                 recognition = candidate.source;
-                if (hiddenBar && discovering && !stillHidden()) {
+                if (hiddenBar && (discovering || checkControls === true || due) && !stillHidden()) {
                     restore();
                 }
 
-                if (originalLayout) {
-                    restore();
-                    reason = "toolbar-shown";
-                } else if (!completeControls(controls)) {
+                // No polling or page action initiates visual hiding. If the site
+                // changes its controls or opens a panel, restore our own styles
+                // and let its original UI continue until a new explicit request.
+                if (!completeControls(controls)) {
                     restore();
                     reason = "controls-incomplete";
-                } else if (hasOverlay(document, toolbar)) {
+                } else if (hiddenBar && hasOverlay(document, toolbar)) {
                     restore();
                     reason = "page-interaction";
                 } else if (hiddenBar) {
                     reason = "toolbar-folded";
-                } else if (failedBar === toolbar && !discovering) {
-                    reason = "layout-unconfirmed";
-                } else if (hideControls(toolbar)) {
-                    reason = "toolbar-folded";
                 } else {
-                    reason = "layout-unconfirmed";
+                    reason = "toolbar-shown";
                 }
                 return status();
             } catch (ignored) {
@@ -848,7 +851,7 @@
                 if (toolbar && hasOverlay(document, toolbar)) {
                     return false;
                 }
-                refresh(true);
+                refresh(false, true);
                 if (!controls || hasOverlay(document, toolbar)) {
                     return false;
                 }
@@ -875,7 +878,6 @@
         }
 
         function restoreOriginalLayout() {
-            originalLayout = true;
             restore();
             if (!disposed) {
                 refresh();
@@ -887,17 +889,32 @@
             if (disposed) {
                 return false;
             }
-            originalLayout = false;
-            failedBar = null;
             refresh(true);
-            return !!hiddenBar;
+            if (hiddenBar) {
+                return true;
+            }
+            if (!toolbar || !controls || !completeControls(controls) || hasOverlay(document, toolbar)) {
+                return false;
+            }
+            try {
+                if (hideControls(toolbar)) {
+                    reason = "toolbar-folded";
+                    status();
+                    return true;
+                }
+            } catch (ignored) {
+                restore();
+            }
+            reason = "layout-unconfirmed";
+            status();
+            return false;
         }
 
         return {
             refresh: refresh,
             isReading: function () { return !disposed && !!toolbar; },
             isToolbarShown: function () { return !!toolbar && !hiddenBar && visible(toolbar); },
-            isOriginalLayout: function () { return originalLayout; },
+            isOriginalLayout: function () { return !hiddenBar; },
             restoreOriginalLayout: restoreOriginalLayout,
             setOriginalLayout: function (enabled) {
                 return enabled ? restoreOriginalLayout() : hideToolbar();

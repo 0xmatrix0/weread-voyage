@@ -1,7 +1,9 @@
 /* Local GTK integration fixture for Kindle powerd's frontlight integer API. */
+#define _POSIX_C_SOURCE 200809L
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 static int handle;
@@ -20,6 +22,15 @@ static void record_operation(const char *operation, int value)
     if (!file) return;
     fprintf(file, "%s %d\n", operation, value);
     fclose(file);
+}
+
+static void wait_for_gate(const char *variable, const char *operation, int value)
+{
+    if (!marked(variable)) return;
+    record_operation(operation, value);
+    const struct timespec delay = {0, 50 * 1000 * 1000};
+    for (int attempt = 0; attempt < 200 && marked(variable); ++attempt)
+        nanosleep(&delay, NULL);
 }
 
 static int valid_property(void *lipc, const char *service, const char *property)
@@ -44,6 +55,7 @@ void LipcClose(void *lipc)
 int LipcGetIntProperty(void *lipc, const char *service, const char *property, int *value)
 {
     if (!valid_property(lipc, service, property) || !value) return -1;
+    wait_for_gate("WEREAD_TEST_LIGHT_HOLD_READ", "get-blocked", 0);
     if (marked("WEREAD_TEST_LIGHT_FAIL_READ")) {
         record_operation("get-error", 0);
         return -1;
@@ -61,6 +73,7 @@ int LipcGetIntProperty(void *lipc, const char *service, const char *property, in
 int LipcSetIntProperty(void *lipc, const char *service, const char *property, int value)
 {
     if (!valid_property(lipc, service, property)) return -1;
+    wait_for_gate("WEREAD_TEST_LIGHT_HOLD_WRITE", "set-blocked", value);
     if (marked("WEREAD_TEST_LIGHT_FAIL_WRITE")) {
         record_operation("set-error", value);
         return -1;

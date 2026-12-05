@@ -32,6 +32,14 @@ for script in common.sh supervisor.sh watchdog.sh power-exit.sh; do
         exit 1
     }
 done
+# Quick Actions is optional; a missing helper leaves the native local
+# brightness panel usable in both startup modes.
+if [ -f "$BIN_DIR/quick-settings.sh" ]; then
+    if ! cp "$BIN_DIR/quick-settings.sh" "$WEREAD_RUNTIME_BIN_DIR/quick-settings.sh" ||
+            ! chmod 700 "$WEREAD_RUNTIME_BIN_DIR/quick-settings.sh"; then
+        rm -f "$WEREAD_RUNTIME_BIN_DIR/quick-settings.sh"
+    fi
+fi
 if [ -f "$PAGEPRESS" ]; then
     cp "$PAGEPRESS" "$WEREAD_RUNTIME_BIN_DIR/pagepress.sh" || {
         discard_runtime_scripts

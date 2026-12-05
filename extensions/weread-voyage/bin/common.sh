@@ -73,7 +73,7 @@ discard_runtime_scripts() {
         runtime_real=$(CDPATH='' cd "$RUN_DIR" && pwd -P) || exit 1
         [ "$discard_real" = "$runtime_real/$discard_name" ] || exit 1
         # Remove only the launcher files we staged, never unknown content.
-        rm -f common.sh supervisor.sh watchdog.sh power-exit.sh pagepress.sh weread-host
+        rm -f common.sh supervisor.sh watchdog.sh power-exit.sh quick-settings.sh pagepress.sh weread-host
     ) || return 1
     rmdir "$discard_path" 2>/dev/null || :
 }
