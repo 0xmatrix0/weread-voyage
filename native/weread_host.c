@@ -1,0 +1,1155 @@
+/*
+ * Kindle Voyage GTK2 / WebKitGTK1 host. Uses only system shared libraries.
+ * The WebView has no exported native objects; scripts injected by this process
+ * are limited to manipulating the official site's DOM.
+ */
+#define _GNU_SOURCE
+#define _DARWIN_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+#include "fsr_input.h"
+
+#define SITE_URL "https://ink.weread.qq.com/"
+#define INK_HOST "ink.weread.qq.com"
+#define READER_HOST "weread.qq.com"
+#define APP_TITLE "L:A_N:application_ID:com.github.wereadvoyage.reader_PC:N_O:U"
+#define TOP_TAP_HEIGHT 48
+#define MENU_HEIGHT 76
+#define MAX_SCRIPT_BYTES (256 * 1024)
+#define LOAD_TIMEOUT_US (INT64_C(60) * 1000 * 1000)
+#define EXIT_COMPAT_WINDOW 75
+
+/* GTK2 and GLib's stable, public C ABI; widgets are opaque except for the
+ * GTypeInstance class pointer and GdkEventKey fields needed by this host. */
+typedef void Widget;
+typedef void Object;
+typedef void Event;
+typedef unsigned long Type;
+typedef unsigned int UInt;
+typedef int Bool;
+typedef void (*Callback)(void);
+typedef struct { void *g_class; } TypeInstance;
+typedef struct {
+    uint32_t domain;
+    int code;
+    char *message;
+} GError;
+typedef struct {
+    int type;
+    void *window;
+    signed char send_event;
+    uint32_t time;
+    unsigned int state;
+    unsigned int keyval;
+} KeyEvent;
+
+enum {
+    GTK_WINDOW_TOPLEVEL = 0,
+    GTK_WINDOW_POPUP = 1,
+    GDK_BUTTON_PRESS_MASK = 1 << 8,
+    GDK_BUTTON_RELEASE_MASK = 1 << 9,
+    GDK_PAGE_UP = 0xff55,
+    GDK_PAGE_DOWN = 0xff56,
+    WEBKIT_NETWORK_ERROR_CANCELLED = 302,
+    WEBKIT_POLICY_ERROR_FRAME_LOAD_INTERRUPTED_BY_POLICY_CHANGE = 102
+};
+
+#define API_LIST(F) \
+    F(Bool, gtk_init_check, (int *, char ***)) \
+    F(void, gtk_main, (void)) \
+    F(void, gtk_main_quit, (void)) \
+    F(Widget *, gtk_window_new, (int)) \
+    F(void, gtk_window_set_title, (Widget *, const char *)) \
+    F(void, gtk_window_set_decorated, (Widget *, Bool)) \
+    F(void, gtk_window_set_accept_focus, (Widget *, Bool)) \
+    F(void, gtk_window_set_transient_for, (Widget *, Widget *)) \
+    F(void, gtk_window_set_default_size, (Widget *, int, int)) \
+    F(void, gtk_window_set_keep_above, (Widget *, Bool)) \
+    F(void, gtk_window_fullscreen, (Widget *)) \
+    F(void, gtk_window_present, (Widget *)) \
+    F(void, gtk_window_move, (Widget *, int, int)) \
+    F(void, gtk_window_resize, (Widget *, int, int)) \
+    F(void, gtk_container_add, (Widget *, Widget *)) \
+    F(void, gtk_container_set_border_width, (Widget *, UInt)) \
+    F(Widget *, gtk_hbox_new, (Bool, int)) \
+    F(Widget *, gtk_vbox_new, (Bool, int)) \
+    F(Widget *, gtk_label_new, (const char *)) \
+    F(void, gtk_label_set_line_wrap, (Widget *, Bool)) \
+    F(void, gtk_box_pack_start, (Widget *, Widget *, Bool, Bool, UInt)) \
+    F(Widget *, gtk_button_new_with_label, (const char *)) \
+    F(void, gtk_widget_set_size_request, (Widget *, int, int)) \
+    F(void, gtk_widget_set_sensitive, (Widget *, Bool)) \
+    F(void, gtk_widget_add_events, (Widget *, int)) \
+    F(void, gtk_widget_show_all, (Widget *)) \
+    F(void, gtk_widget_show, (Widget *)) \
+    F(void, gtk_widget_hide, (Widget *)) \
+    F(void, gtk_widget_destroy, (Widget *)) \
+    F(void, gtk_widget_grab_focus, (Widget *)) \
+    F(void *, gtk_widget_get_window, (Widget *)) \
+    F(void *, gdk_screen_get_default, (void)) \
+    F(int, gdk_screen_get_width, (void *)) \
+    F(int, gdk_screen_get_height, (void *)) \
+    F(int, gdk_window_get_origin, (void *, int *, int *)) \
+    F(void, gdk_drawable_get_size, (void *, int *, int *)) \
+    F(Bool, gdk_event_get_coords, (Event *, double *, double *)) \
+    F(unsigned long, g_signal_connect_data, (void *, const char *, Callback, void *, void *, int)) \
+    F(UInt, g_timeout_add, (UInt, Bool (*)(void *), void *)) \
+    F(int64_t, g_get_monotonic_time, (void)) \
+    F(void *, g_object_class_find_property, (void *, const char *)) \
+    F(UInt, g_signal_lookup, (const char *, Type)) \
+    F(Type, webkit_web_view_get_type, (void)) \
+    F(void, g_object_set, (void *, const char *, ...)) \
+    F(void, g_object_get, (void *, const char *, ...)) \
+    F(void, g_object_unref, (void *)) \
+    F(void, g_free, (void *)) \
+    F(Widget *, webkit_web_view_new, (void)) \
+    F(void, webkit_web_view_load_uri, (Widget *, const char *)) \
+    F(void, webkit_web_view_stop_loading, (Widget *)) \
+    F(UInt, webkit_network_error_quark, (void)) \
+    F(UInt, webkit_policy_error_quark, (void)) \
+    F(const char *, webkit_web_view_get_uri, (Widget *)) \
+    F(void *, webkit_web_view_get_main_frame, (Widget *)) \
+    F(void *, webkit_web_view_get_settings, (Widget *)) \
+    F(void, webkit_web_view_execute_script, (Widget *, const char *)) \
+    F(void *, webkit_web_frame_get_global_context, (void *)) \
+    F(void *, JSStringCreateWithUTF8CString, (const char *)) \
+    F(void, JSStringRelease, (void *)) \
+    F(void *, JSEvaluateScript, (void *, void *, void *, void *, int, void **)) \
+    F(bool, JSValueIsBoolean, (void *, void *)) \
+    F(bool, JSValueToBoolean, (void *, void *)) \
+    F(int, webkit_web_navigation_action_get_reason, (void *)) \
+    F(const char *, webkit_web_frame_get_uri, (void *)) \
+    F(void, webkit_web_policy_decision_ignore, (void *)) \
+    F(void, webkit_web_policy_decision_use, (void *)) \
+    F(const char *, webkit_network_request_get_uri, (void *)) \
+    F(void, webkit_network_request_set_uri, (void *, const char *)) \
+    F(void *, webkit_get_default_session, (void)) \
+    F(Type, soup_cookie_jar_get_type, (void)) \
+    F(void *, soup_cookie_jar_text_new, (const char *, Bool)) \
+    F(void, soup_session_remove_feature_by_type, (void *, Type)) \
+    F(void, soup_session_add_feature, (void *, void *)) \
+    F(void *, soup_session_get_feature, (void *, Type))
+
+#define DECLARE(ret, name, params) ret (*name) params;
+static struct { API_LIST(DECLARE) } api;
+#undef DECLARE
+
+static bool load_system_libraries(void)
+{
+    const char *const libraries[][3] = {
+        {"libglib-2.0.so.0", NULL},
+        {"libgobject-2.0.so.0", NULL},
+        {"libgdk-x11-2.0.so.0", NULL},
+        {"libgtk-x11-2.0.so.0", NULL},
+        {"libsoup-2.4.so.1", "libsoup-2.4.so.0", NULL},
+        {"libwebkitgtk-1.0.so.0", "libwebkit-1.0.so.2", NULL}
+    };
+    for (size_t i = 0; i < sizeof(libraries) / sizeof(libraries[0]); ++i) {
+        void *handle = NULL;
+        for (size_t j = 0; libraries[i][j]; ++j) {
+            handle = dlopen(libraries[i][j], RTLD_NOW | RTLD_GLOBAL);
+            if (handle) break;
+        }
+        if (!handle) {
+            fprintf(stderr, "weread-host: system library unavailable: %s\n", libraries[i][0]);
+            return false;
+        }
+    }
+
+#define LOAD(ret, name, params) \
+    api.name = (__typeof__(api.name)) dlsym(RTLD_DEFAULT, #name); \
+    if (!api.name) { \
+        fprintf(stderr, "weread-host: required system API unavailable: %s\n", #name); \
+        return false; \
+    }
+    API_LIST(LOAD)
+#undef LOAD
+    return true;
+}
+
+static bool has_property(Object *object, const char *property)
+{
+    return object && api.g_object_class_find_property(
+        ((const TypeInstance *)object)->g_class, property);
+}
+
+static void set_flag(Object *object, const char *property, Bool value)
+{
+    if (has_property(object, property))
+        api.g_object_set(object, property, value, NULL);
+}
+
+static bool configure_session(Object *session)
+{
+    if (!has_property(session, "ssl-strict")) {
+        fprintf(stderr, "weread-host: strict TLS verification is unavailable\n");
+        return false;
+    }
+
+    if (has_property(session, "ssl-use-system-ca-file")) {
+        set_flag(session, "ssl-use-system-ca-file", 1);
+        Bool system_ca = 0;
+        api.g_object_get(session, "ssl-use-system-ca-file", &system_ca, NULL);
+        if (!system_ca) return false;
+    } else if (has_property(session, "ssl-ca-file")) {
+        const char *const candidates[] = {
+            "/etc/ssl/certs/ca-certificates.crt",
+            "/etc/ssl/certs/ca-bundle.crt",
+            "/etc/ssl/cert.pem",
+            "/usr/share/curl/curl-ca-bundle.crt",
+            "/etc/pki/tls/certs/ca-bundle.crt"
+        };
+        char *current_ca = NULL;
+        api.g_object_get(session, "ssl-ca-file", &current_ca, NULL);
+        bool has_ca = current_ca && access(current_ca, R_OK) == 0;
+        for (size_t i = 0; !has_ca && i < sizeof(candidates) / sizeof(candidates[0]); ++i) {
+            if (access(candidates[i], R_OK) == 0) {
+                api.g_object_set(session, "ssl-ca-file", candidates[i], NULL);
+                has_ca = true;
+            }
+        }
+        api.g_free(current_ca);
+        if (!has_ca) {
+            fprintf(stderr, "weread-host: system TLS trust store unavailable\n");
+            return false;
+        }
+    }
+    api.g_object_set(session, "ssl-strict", 1, NULL);
+    Bool strict = 0;
+    api.g_object_get(session, "ssl-strict", &strict, NULL);
+    return strict != 0;
+}
+
+static void configure_view(Widget *view)
+{
+    Object *settings = api.webkit_web_view_get_settings(view);
+    set_flag(settings, "enable-plugins", 0);
+    set_flag(settings, "enable-java-applet", 0);
+    set_flag(settings, "enable-developer-extras", 0);
+    set_flag(settings, "enable-file-access-from-file-uris", 0);
+    set_flag(settings, "enable-universal-access-from-file-uris", 0);
+    set_flag(settings, "javascript-can-open-windows-automatically", 0);
+    set_flag(settings, "enable-default-context-menu", 0);
+    set_flag(settings, "enable-private-browsing", 0);
+    if (has_property(settings, "user-agent")) {
+        char *user_agent = NULL;
+        api.g_object_get(settings, "user-agent", &user_agent, NULL);
+        if (user_agent && !strstr(user_agent, "Kindle")) {
+            const char suffix[] = " Kindle/3.0+";
+            char *kindle_agent = malloc(strlen(user_agent) + sizeof(suffix));
+            if (kindle_agent) {
+                strcpy(kindle_agent, user_agent);
+                strcat(kindle_agent, suffix);
+                api.g_object_set(settings, "user-agent", kindle_agent, NULL);
+                free(kindle_agent);
+            }
+        }
+        api.g_free(user_agent);
+    }
+}
+
+static bool secure_cookie_file(const char *path)
+{
+    int fd = open(path, O_WRONLY | O_CREAT | O_NOFOLLOW | O_NONBLOCK, 0600);
+    if (fd < 0) return false;
+    struct stat info;
+    bool ok = fstat(fd, &info) == 0 && S_ISREG(info.st_mode) &&
+              info.st_uid == geteuid() && info.st_nlink == 1 &&
+              fchmod(fd, 0600) == 0;
+    close(fd);
+    return ok;
+}
+
+static bool install_cookie_jar(Object *session, const char *path)
+{
+    if (!secure_cookie_file(path)) {
+        fprintf(stderr, "weread-host: cannot open private cookie file\n");
+        return false;
+    }
+    Object *jar = api.soup_cookie_jar_text_new(path, 0);
+    if (!jar) return false;
+    Type jar_type = api.soup_cookie_jar_get_type();
+    api.soup_session_remove_feature_by_type(session, jar_type);
+    api.soup_session_add_feature(session, jar);
+    bool installed = api.soup_session_get_feature(session, jar_type) == jar;
+    api.g_object_unref(jar);
+    return installed;
+}
+
+static bool is_https(const char *uri)
+{
+    static const char scheme[] = "https://";
+    if (!uri || strncasecmp(uri, scheme, sizeof(scheme) - 1) != 0)
+        return false;
+    const char *authority = uri + sizeof(scheme) - 1;
+    size_t authority_length = strcspn(authority, "/?#");
+    if (!authority_length) return false;
+    for (const unsigned char *p = (const unsigned char *)uri; *p; ++p)
+        if (*p <= 0x20 || *p == 0x7f || *p == '\\') return false;
+    return true;
+}
+
+/* An explicit port 443 is the same HTTPS origin. User-info and alternative
+ * host spellings deliberately do not qualify for reader-script injection. */
+static bool matches_authority(const char *authority, size_t length, const char *host)
+{
+    size_t expected = strlen(host);
+    if (strncasecmp(authority, host, expected) != 0) return false;
+    return length == expected ||
+           (length == expected + 4 && !memcmp(authority + expected, ":443", 4));
+}
+
+static bool is_official_origin(const char *uri)
+{
+    if (!is_https(uri)) return false;
+    const char *authority = uri + sizeof("https://") - 1;
+    size_t length = strcspn(authority, "/?#");
+    return matches_authority(authority, length, INK_HOST) ||
+           matches_authority(authority, length, READER_HOST);
+}
+
+static bool is_safe_subresource(const char *uri)
+{
+    return is_https(uri) ||
+           (uri && (!strcasecmp(uri, "about:blank") ||
+                    !strncasecmp(uri, "data:", 5) ||
+                    !strncasecmp(uri, "blob:", 5)));
+}
+
+typedef struct {
+    bool held;
+    bool owned;
+    bool released;
+    uint32_t release_time;
+} KeyState;
+
+/* X11 autorepeat may synthesize release/press with the same timestamp. */
+static bool key_press(KeyState *key, uint32_t time)
+{
+    bool repeat = key->held || (key->released && key->release_time == time);
+    key->held = true;
+    key->released = false;
+    return !repeat;
+}
+
+static void key_release(KeyState *key, uint32_t time)
+{
+    key->held = false;
+    key->released = true;
+    key->release_time = time;
+}
+
+typedef struct {
+    const char *app_dir;
+    const char *cookie_file;
+    const char *ready_file;
+    const char *awake_file;
+    bool mapped_input;
+    bool probe;
+} Options;
+
+typedef struct {
+    Options options;
+    Widget *window;
+    Widget *view;
+    Widget *content_box;
+    Widget *error_panel;
+    Widget *error_retry;
+    Widget *error_compat;
+    Widget *menu;
+    Widget *actions[3];
+    FsrInput *fsr;
+    char *adapter_source;
+    char *diagnostics_marker;
+    char *diagnostics_log;
+    bool loaded;
+    bool load_failed;
+    bool request_started;
+    bool error_visible;
+    bool compat_requested;
+    int64_t load_deadline;
+    bool menu_open;
+    bool focused;
+    bool consume_release;
+    bool ready;
+    bool running;
+    bool failed;
+    KeyState keys[2];
+} App;
+
+static volatile sig_atomic_t quit_requested;
+static volatile sig_atomic_t focus_requested;
+static volatile sig_atomic_t power_changed;
+
+static void on_signal(int number)
+{
+    if (number == SIGUSR1) focus_requested = 1;
+    else if (number == SIGUSR2) power_changed = 1;
+    else quit_requested = 1;
+}
+
+static bool main_frame(App *app, void *frame)
+{
+    return frame == api.webkit_web_view_get_main_frame(app->view);
+}
+
+static bool official_document(App *app)
+{
+    return app->loaded &&
+           is_official_origin(api.webkit_web_view_get_uri(app->view)) &&
+           is_official_origin(api.webkit_web_frame_get_uri(
+               api.webkit_web_view_get_main_frame(app->view)));
+}
+
+#define OFFICIAL_JS_GUARD \
+    "var h=location.hostname.toLowerCase();if(location.protocol!=='https:'||" \
+    "(h!=='" INK_HOST "'&&h!=='" READER_HOST "')||(location.port&&location.port!=='443'))return;"
+
+static const char *const action_scripts[] = {
+    "(function(){" OFFICIAL_JS_GUARD "if(window.__wereadVoyageReader)window.__wereadVoyageReader.bookshelf();})();",
+    "(function(){" OFFICIAL_JS_GUARD "if(window.__wereadVoyageReader)window.__wereadVoyageReader.contents();})();",
+    "(function(){" OFFICIAL_JS_GUARD "var a=window.__wereadVoyageReader;if(a){if(a.isToolbarShown())a.hideToolbar();else a.showToolbar();}})();",
+    "(function(){" OFFICIAL_JS_GUARD "var a=window.__wereadVoyageReader;if(a&&a.isReading()&&!a.hasOverlay())a.turnPage('previous');})();",
+    "(function(){" OFFICIAL_JS_GUARD "var a=window.__wereadVoyageReader;if(a&&a.isReading()&&!a.hasOverlay())a.turnPage('next');})();"
+};
+
+/* The optional diagnostics use fixed local event labels and timestamps only. */
+static void log_event(App *app, const char *label)
+{
+    if (!app->diagnostics_marker || !app->diagnostics_log ||
+        access(app->diagnostics_marker, F_OK) != 0) return;
+    int fd = open(app->diagnostics_log,
+                  O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_NONBLOCK, 0600);
+    if (fd < 0) return;
+    struct stat info;
+    if (fstat(fd, &info) == 0 && S_ISREG(info.st_mode) && info.st_nlink == 1) {
+        char timestamp[32];
+        char line[128];
+        time_t now = time(NULL);
+        struct tm local;
+        if (localtime_r(&now, &local) &&
+            strftime(timestamp, sizeof(timestamp), "%Y-%m-%d %H:%M:%S", &local)) {
+            int length = snprintf(line, sizeof(line), "%s gtk %s\n", timestamp, label);
+            if (length > 0 && (size_t)length < sizeof(line))
+                (void)write(fd, line, (size_t)length);
+        }
+    }
+    close(fd);
+}
+
+static void log_direction(App *app, int direction, const char *source)
+{
+    if (!app->diagnostics_marker) return;
+    char label[64];
+    snprintf(label, sizeof(label), "input %s direction=%s", source,
+             direction < 0 ? "previous" : "next");
+    log_event(app, label);
+}
+
+static void perform_action(App *app, unsigned int action)
+{
+    if (official_document(app))
+        api.webkit_web_view_execute_script(app->view, action_scripts[action]);
+}
+
+/* Poll only local UI state using fixed code. It cannot invoke anything native.
+ * A positive result is used exclusively to enable the user-configured PagePress
+ * adapter while the native window is still focused and the menu is closed. */
+static bool evaluate_boolean(App *app, const char *script)
+{
+    if (!official_document(app)) return false;
+    void *context = api.webkit_web_frame_get_global_context(
+        api.webkit_web_view_get_main_frame(app->view));
+    if (!context) return false;
+    void *source = api.JSStringCreateWithUTF8CString(script);
+    if (!source) return false;
+    void *exception = NULL;
+    void *value = api.JSEvaluateScript(context, source, NULL, NULL, 1, &exception);
+    api.JSStringRelease(source);
+    return !exception && value && api.JSValueIsBoolean(context, value) &&
+           api.JSValueToBoolean(context, value);
+}
+
+static bool reader_can_turn(App *app)
+{
+    static const char script[] =
+        "(function(){" OFFICIAL_JS_GUARD
+        "var a=window.__wereadVoyageReader;if(!a)return false;"
+        "var s=a.refresh();return !!(s.recognized&&s.canPageTurn&&!a.hasOverlay()&&"
+        "!document.hidden&&!document.webkitHidden);})();";
+    return evaluate_boolean(app, script);
+}
+
+static bool awake_for_mapping(App *app)
+{
+    return app->options.awake_file && access(app->options.awake_file, F_OK) == 0;
+}
+
+static void suspend_fsr(App *app)
+{
+    if (app->fsr) {
+        bool was_active = fsr_input_is_active(app->fsr);
+        fsr_input_set_active(app->fsr, 0);
+        if (was_active) {
+            memset(app->keys, 0, sizeof(app->keys));
+            log_event(app, "input evdev-released");
+        }
+    }
+}
+
+static Bool poll_reader(void *data)
+{
+    App *app = data;
+    bool eligible = app->focused && !app->menu_open && reader_can_turn(app) &&
+                    awake_for_mapping(app);
+    if (app->fsr) {
+        bool was_active = fsr_input_is_active(app->fsr);
+        bool active = fsr_input_set_active(app->fsr, eligible);
+        if (was_active != active) {
+            memset(app->keys, 0, sizeof(app->keys));
+            log_event(app, active ? "input evdev-grabbed" : "input evdev-released");
+        }
+    }
+    return 1;
+}
+
+static void on_fsr_turn(void *data, int direction)
+{
+    App *app = data;
+    if (!app->focused || app->menu_open || !awake_for_mapping(app) ||
+        !reader_can_turn(app)) {
+        suspend_fsr(app);
+        return;
+    }
+    if (direction && fsr_input_is_active(app->fsr)) {
+        log_direction(app, direction, "evdev");
+        perform_action(app, direction < 0 ? 3U : 4U);
+    }
+}
+
+static void set_actions(App *app)
+{
+    static const char *const checks[] = {
+        "(function(){" OFFICIAL_JS_GUARD "var a=window.__wereadVoyageReader;"
+        "return !!(a&&a.refresh().canBookshelf&&!a.hasOverlay());})();",
+        "(function(){" OFFICIAL_JS_GUARD "var a=window.__wereadVoyageReader;"
+        "return !!(a&&a.refresh().canContents&&!a.hasOverlay());})();",
+        "(function(){" OFFICIAL_JS_GUARD "var a=window.__wereadVoyageReader;"
+        "return !!(a&&a.refresh().recognized&&!a.hasOverlay());})();"
+    };
+    for (size_t i = 0; i < sizeof(checks) / sizeof(checks[0]); ++i)
+        api.gtk_widget_set_sensitive(app->actions[i], evaluate_boolean(app, checks[i]));
+}
+
+static void show_menu(App *app)
+{
+    void *window = api.gtk_widget_get_window(app->view);
+    if (!window) return;
+    int x = 0, y = 0, width = 0, height = 0;
+    api.gdk_window_get_origin(window, &x, &y);
+    api.gdk_drawable_get_size(window, &width, &height);
+    if (width <= 0 || height < MENU_HEIGHT) return;
+    set_actions(app);
+    app->menu_open = true;
+    suspend_fsr(app);
+    api.gtk_window_move(app->menu, x, y);
+    api.gtk_window_resize(app->menu, width, MENU_HEIGHT);
+    api.gtk_widget_show_all(app->menu);
+}
+
+static void hide_menu(App *app)
+{
+    if (app->menu_open) {
+        app->menu_open = false;
+        api.gtk_widget_hide(app->menu);
+    }
+}
+
+static void show_load_error(App *app, const char *diagnostic)
+{
+    if (app->error_visible) return;
+    app->error_visible = true;
+    app->loaded = false;
+    app->load_failed = true;
+    app->load_deadline = 0;
+    hide_menu(app);
+    suspend_fsr(app);
+    set_actions(app);
+    log_event(app, diagnostic);
+    api.webkit_web_view_stop_loading(app->view);
+    api.gtk_widget_hide(app->view);
+    api.gtk_widget_show_all(app->error_panel);
+    api.gtk_widget_grab_focus(app->error_retry);
+}
+
+static void start_site_load(App *app)
+{
+    app->error_visible = false;
+    app->loaded = false;
+    app->load_failed = false;
+    app->request_started = true;
+    app->load_deadline = api.g_get_monotonic_time() + LOAD_TIMEOUT_US;
+    api.gtk_widget_hide(app->error_panel);
+    api.gtk_widget_show_all(app->view);
+    api.gtk_widget_grab_focus(app->view);
+    api.webkit_web_view_load_uri(app->view, SITE_URL);
+}
+
+static void on_error_action(Widget *button, void *data)
+{
+    App *app = data;
+    if (button == app->error_retry) {
+        log_event(app, "load user-retry");
+        start_site_load(app);
+        return;
+    }
+    if (button == app->error_compat) {
+        log_event(app, "load user-compat-window");
+        app->compat_requested = true;
+    }
+    if (app->running) api.gtk_main_quit();
+}
+
+static Bool on_view_press(Widget *widget, Event *event, void *data)
+{
+    (void)widget;
+    App *app = data;
+    if (app->menu_open) {
+        hide_menu(app);
+        app->consume_release = true;
+        return 1;
+    }
+    app->consume_release = false;
+    double x, y;
+    if (api.gdk_event_get_coords(event, &x, &y) && y >= 0 && y < TOP_TAP_HEIGHT) {
+        show_menu(app);
+        app->consume_release = app->menu_open;
+        return app->menu_open;
+    }
+    return 0;
+}
+
+static Bool on_view_release(Widget *widget, Event *event, void *data)
+{
+    (void)widget;
+    (void)event;
+    App *app = data;
+    bool consumed = app->consume_release;
+    app->consume_release = false;
+    return consumed;
+}
+
+static void on_menu_action(Widget *button, void *data)
+{
+    App *app = data;
+    hide_menu(app);
+    app->consume_release = false;
+    for (unsigned int i = 0; i < 3; ++i) {
+        if (button == app->actions[i]) {
+            perform_action(app, i);
+            return;
+        }
+    }
+    if (app->running) api.gtk_main_quit();
+}
+
+static Bool on_focus_in(Widget *widget, Event *event, void *data)
+{
+    (void)widget;
+    (void)event;
+    App *app = data;
+    app->focused = true;
+    log_event(app, "focus in");
+    return 0;
+}
+
+static Bool on_focus_out(Widget *widget, Event *event, void *data)
+{
+    (void)widget;
+    (void)event;
+    App *app = data;
+    app->focused = false;
+    log_event(app, "focus out");
+    suspend_fsr(app);
+    app->consume_release = false;
+    memset(app->keys, 0, sizeof(app->keys));
+    hide_menu(app);
+    return 0;
+}
+
+static int key_direction(const KeyEvent *event)
+{
+    if (event->keyval == GDK_PAGE_UP) return 0;
+    if (event->keyval == GDK_PAGE_DOWN) return 1;
+    return -1;
+}
+
+static Bool on_key_press(Widget *widget, KeyEvent *event, void *data)
+{
+    (void)widget;
+    App *app = data;
+    int direction = key_direction(event);
+    if (direction < 0) return 0;
+    KeyState *key = &app->keys[direction];
+    int page_direction = direction == 0 ? -1 : 1;
+    if (app->options.mapped_input &&
+        fsr_input_block_system_key(app->fsr, page_direction, 1)) {
+        memset(key, 0, sizeof(*key));
+        return 1;
+    }
+
+    if (!key_press(key, event->time))
+        return key->owned || app->menu_open;
+
+    bool mapped = app->options.mapped_input && app->focused && !app->menu_open &&
+                  awake_for_mapping(app) && reader_can_turn(app);
+    key->owned = app->menu_open || mapped;
+    if (app->focused && !app->menu_open) {
+        const char *source = mapped ? "x11-mapped" :
+            (app->options.mapped_input ? "x11-pass-through" : "x11-system");
+        log_direction(app, page_direction, source);
+    }
+    if (mapped)
+        perform_action(app, (unsigned int)direction + 3);
+    return key->owned;
+}
+
+static Bool on_key_release(Widget *widget, KeyEvent *event, void *data)
+{
+    (void)widget;
+    App *app = data;
+    int direction = key_direction(event);
+    if (direction < 0) return 0;
+    KeyState *key = &app->keys[direction];
+    if (app->options.mapped_input &&
+        fsr_input_block_system_key(app->fsr, direction == 0 ? -1 : 1, 0)) {
+        memset(key, 0, sizeof(*key));
+        return 1;
+    }
+    key_release(key, event->time);
+    return key->owned || app->menu_open;
+}
+
+static Bool on_navigation(Widget *view, void *frame, void *request,
+                          void *action, void *decision, void *data)
+{
+    (void)view;
+    (void)action;
+    App *app = data;
+    const char *uri = api.webkit_network_request_get_uri(request);
+    bool allowed = main_frame(app, frame) ? is_https(uri) : is_safe_subresource(uri);
+    if (allowed) api.webkit_web_policy_decision_use(decision);
+    else api.webkit_web_policy_decision_ignore(decision);
+    return 1;
+}
+
+static Bool on_new_window(Widget *view, void *frame, void *request,
+                          void *action, void *decision, void *data)
+{
+    App *app = data;
+    const char *uri = api.webkit_network_request_get_uri(request);
+    /* WebKit's LINK_CLICKED reason is 0. No script-opened native windows. */
+    char *copy = main_frame(app, frame) && action &&
+                 api.webkit_web_navigation_action_get_reason(action) == 0 &&
+                 is_https(uri) ? strdup(uri) : NULL;
+    api.webkit_web_policy_decision_ignore(decision);
+    if (copy) {
+        api.webkit_web_view_load_uri(view, copy);
+        free(copy);
+    }
+    return 1;
+}
+
+static Widget *on_create_window(Widget *view, void *frame, void *data)
+{
+    (void)view;
+    (void)frame;
+    (void)data;
+    return NULL;
+}
+
+static void on_resource(Widget *view, void *frame, void *resource,
+                        void *request, void *redirect, void *data)
+{
+    (void)view;
+    (void)frame;
+    (void)resource;
+    (void)data;
+    const char *uri = api.webkit_network_request_get_uri(request);
+    if (!is_safe_subresource(uri) || (redirect && !is_https(uri)))
+        api.webkit_network_request_set_uri(request, "about:blank");
+}
+
+static void on_load_start(Widget *view, void *frame, void *data)
+{
+    (void)view;
+    App *app = data;
+    if (!main_frame(app, frame) || !app->request_started || app->error_visible) return;
+    hide_menu(app);
+    app->loaded = false;
+    app->load_failed = false;
+    if (!app->load_deadline)
+        app->load_deadline = api.g_get_monotonic_time() + LOAD_TIMEOUT_US;
+    suspend_fsr(app);
+    set_actions(app);
+}
+
+static bool is_cancelled_load(const GError *error)
+{
+    return error &&
+        ((error->domain == api.webkit_network_error_quark() &&
+          error->code == WEBKIT_NETWORK_ERROR_CANCELLED) ||
+         (error->domain == api.webkit_policy_error_quark() &&
+          error->code == WEBKIT_POLICY_ERROR_FRAME_LOAD_INTERRUPTED_BY_POLICY_CHANGE));
+}
+
+static Bool on_load_error(Widget *view, void *frame, const char *uri, GError *error, void *data)
+{
+    (void)view;
+    (void)uri;
+    App *app = data;
+    if (!main_frame(app, frame) || !app->request_started) return 0;
+    if (app->error_visible || is_cancelled_load(error)) return 1;
+    show_load_error(app, "load main-document-error");
+    return 1;
+}
+
+static void on_load_finish(Widget *view, void *frame, void *data)
+{
+    App *app = data;
+    if (!main_frame(app, frame) || !app->request_started || app->error_visible) return;
+    if (app->load_failed || !is_https(api.webkit_web_view_get_uri(view)) ||
+        !is_https(api.webkit_web_frame_get_uri(frame))) {
+        show_load_error(app, "load main-document-unavailable");
+        return;
+    }
+    app->loaded = true;
+    app->load_deadline = 0;
+    log_event(app, "load main-document-finished");
+    if (official_document(app)) {
+        api.webkit_web_view_execute_script(view, app->adapter_source);
+        poll_reader(app);
+    }
+    set_actions(app);
+}
+
+static char *app_path(const char *app_dir, const char *suffix)
+{
+    size_t length = strlen(app_dir) + strlen(suffix) + 1;
+    char *path = malloc(length);
+    if (path) snprintf(path, length, "%s%s", app_dir, suffix);
+    return path;
+}
+
+static char *read_adapter(const char *app_dir)
+{
+    const char suffix[] = "/waf/reader-adapter.js";
+    const char prefix[] = "(function(){" OFFICIAL_JS_GUARD "\n";
+    const char finish[] =
+        "\nif(window.__wereadVoyageReader&&window.__wereadVoyageReader.dispose)"
+        "window.__wereadVoyageReader.dispose();"
+        "if(window.WereadReader&&window.WereadReader.create)"
+        "window.__wereadVoyageReader=window.WereadReader.create(document,{});"
+        "if(window.__wereadVoyageReader)window.__wereadVoyageReader.refresh();})();";
+    char *path = app_path(app_dir, suffix);
+    if (!path) return NULL;
+    FILE *file = fopen(path, "rb");
+    free(path);
+    if (!file) return NULL;
+    char *source = malloc(MAX_SCRIPT_BYTES + sizeof(prefix) + sizeof(finish));
+    if (!source) {
+        fclose(file);
+        return NULL;
+    }
+    memcpy(source, prefix, sizeof(prefix) - 1);
+    size_t size = fread(source + sizeof(prefix) - 1, 1, MAX_SCRIPT_BYTES, file);
+    bool good = size > 0 && size < MAX_SCRIPT_BYTES && feof(file) && !ferror(file);
+    fclose(file);
+    if (!good) {
+        free(source);
+        return NULL;
+    }
+    memcpy(source + sizeof(prefix) - 1 + size, finish, sizeof(finish));
+    return source;
+}
+
+static bool publish_ready(const char *path)
+{
+    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    if (fd < 0) return false;
+    if (close(fd) != 0) {
+        unlink(path);
+        return false;
+    }
+    return true;
+}
+
+static Bool on_map(Widget *widget, Event *event, void *data)
+{
+    (void)widget;
+    (void)event;
+    App *app = data;
+    if (!app->ready) {
+        app->ready = publish_ready(app->options.ready_file);
+        if (!app->ready) {
+            fprintf(stderr, "weread-host: failed to mark window ready\n");
+            app->failed = true;
+            quit_requested = 1;
+        }
+    }
+    return 0;
+}
+
+static Bool on_delete(Widget *widget, Event *event, void *data)
+{
+    (void)widget;
+    (void)event;
+    App *app = data;
+    if (app->running) api.gtk_main_quit();
+    return 1;
+}
+
+static Bool poll_signals(void *data)
+{
+    App *app = data;
+    if (quit_requested) {
+        api.gtk_main_quit();
+        return 0;
+    }
+    if (app->load_deadline && api.g_get_monotonic_time() >= app->load_deadline)
+        show_load_error(app, "load main-document-timeout");
+    if (power_changed) {
+        power_changed = 0;
+        if (!awake_for_mapping(app)) {
+            suspend_fsr(app);
+            memset(app->keys, 0, sizeof(app->keys));
+            hide_menu(app);
+        } else {
+            poll_reader(app);
+        }
+    }
+    if (focus_requested) {
+        focus_requested = 0;
+        api.gtk_window_present(app->window);
+        api.gtk_widget_grab_focus(app->error_visible ? app->error_retry : app->view);
+    }
+    return 1;
+}
+
+#define CONNECT(object, signal, callback, data) \
+    api.g_signal_connect_data((object), (signal), (Callback)(callback), (data), NULL, 0)
+
+static bool validate_webkit_signals(void)
+{
+    const char *const names[] = {
+        "navigation-policy-decision-requested",
+        "new-window-policy-decision-requested",
+        "create-web-view",
+        "resource-request-starting",
+        "load-started",
+        "load-committed",
+        "load-error",
+        "load-finished"
+    };
+    Type view_type = api.webkit_web_view_get_type();
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
+        if (!api.g_signal_lookup(names[i], view_type)) {
+            fprintf(stderr, "weread-host: required WebKit signal unavailable: %s\n", names[i]);
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool build_window(App *app)
+{
+    void *screen = api.gdk_screen_get_default();
+    int width = api.gdk_screen_get_width(screen);
+    int height = api.gdk_screen_get_height(screen);
+
+    app->window = api.gtk_window_new(GTK_WINDOW_TOPLEVEL);
+    app->menu = api.gtk_window_new(GTK_WINDOW_POPUP);
+    Widget *box = api.gtk_hbox_new(1, 4);
+    if (!app->window || !app->menu || !box) return false;
+
+    api.gtk_window_set_title(app->window, APP_TITLE);
+    api.gtk_window_set_decorated(app->window, 0);
+    api.gtk_window_set_default_size(app->window, width, height);
+    api.gtk_window_fullscreen(app->window);
+    app->content_box = api.gtk_vbox_new(0, 0);
+    app->error_panel = api.gtk_vbox_new(0, 12);
+    if (!app->content_box || !app->error_panel) return false;
+    api.gtk_container_add(app->window, app->content_box);
+    api.gtk_box_pack_start(app->content_box, app->view, 1, 1, 0);
+    api.gtk_box_pack_start(app->content_box, app->error_panel, 1, 1, 0);
+    api.gtk_container_set_border_width(app->error_panel, 32);
+    Widget *error_title = api.gtk_label_new("微信读书加载失败");
+    Widget *error_info = api.gtk_label_new("请检查网络后重试，或使用系统兼容窗口。");
+    if (!error_title || !error_info) return false;
+    api.gtk_label_set_line_wrap(error_title, 1);
+    api.gtk_label_set_line_wrap(error_info, 1);
+    api.gtk_box_pack_start(app->error_panel, error_title, 0, 0, 16);
+    api.gtk_box_pack_start(app->error_panel, error_info, 0, 0, 16);
+
+    const char *const error_labels[] = {"重试", "使用系统兼容窗口", "退出阅读"};
+    for (size_t i = 0; i < sizeof(error_labels) / sizeof(error_labels[0]); ++i) {
+        Widget *button = api.gtk_button_new_with_label(error_labels[i]);
+        if (!button) return false;
+        api.gtk_widget_set_size_request(button, -1, MENU_HEIGHT);
+        api.gtk_box_pack_start(app->error_panel, button, 0, 0, 0);
+        if (i == 0) app->error_retry = button;
+        else if (i == 1) app->error_compat = button;
+        CONNECT(button, "clicked", on_error_action, app);
+    }
+
+    api.gtk_window_set_decorated(app->menu, 0);
+    api.gtk_window_set_accept_focus(app->menu, 0);
+    api.gtk_window_set_transient_for(app->menu, app->window);
+    api.gtk_window_set_keep_above(app->menu, 1);
+    api.gtk_container_set_border_width(app->menu, 3);
+    api.gtk_container_add(app->menu, box);
+
+    const char *labels[] = {"书架", "目录", "更多", "退出阅读"};
+    for (size_t i = 0; i < sizeof(labels) / sizeof(labels[0]); ++i) {
+        Widget *button = api.gtk_button_new_with_label(labels[i]);
+        if (!button) return false;
+        api.gtk_widget_set_size_request(button, -1, MENU_HEIGHT - 6);
+        api.gtk_box_pack_start(box, button, 1, 1, 0);
+        if (i < 3) app->actions[i] = button;
+        CONNECT(button, "clicked", on_menu_action, app);
+    }
+
+    api.gtk_widget_add_events(app->view, GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK);
+    CONNECT(app->view, "button-press-event", on_view_press, app);
+    CONNECT(app->view, "button-release-event", on_view_release, app);
+    CONNECT(app->view, "navigation-policy-decision-requested", on_navigation, app);
+    CONNECT(app->view, "new-window-policy-decision-requested", on_new_window, app);
+    CONNECT(app->view, "create-web-view", on_create_window, app);
+    CONNECT(app->view, "resource-request-starting", on_resource, app);
+    CONNECT(app->view, "load-started", on_load_start, app);
+    CONNECT(app->view, "load-committed", on_load_start, app);
+    CONNECT(app->view, "load-error", on_load_error, app);
+    CONNECT(app->view, "load-finished", on_load_finish, app);
+    CONNECT(app->window, "map-event", on_map, app);
+    CONNECT(app->window, "delete-event", on_delete, app);
+    CONNECT(app->window, "focus-in-event", on_focus_in, app);
+    CONNECT(app->window, "focus-out-event", on_focus_out, app);
+    CONNECT(app->window, "key-press-event", on_key_press, app);
+    CONNECT(app->window, "key-release-event", on_key_release, app);
+    CONNECT(app->menu, "key-press-event", on_key_press, app);
+    CONNECT(app->menu, "key-release-event", on_key_release, app);
+    return true;
+}
+
+static bool parse_options(int argc, char **argv, Options *options)
+{
+    if (argc == 2 && !strcmp(argv[1], "--probe")) {
+        options->probe = true;
+        return true;
+    }
+    if (argc < 2 || strcmp(argv[1], "--run")) return false;
+    for (int i = 2; i + 1 < argc; i += 2) {
+        if (!strcmp(argv[i], "--app-dir") && !options->app_dir) {
+            options->app_dir = argv[i + 1];
+        } else if (!strcmp(argv[i], "--cookie-file") && !options->cookie_file) {
+            options->cookie_file = argv[i + 1];
+        } else if (!strcmp(argv[i], "--ready-file") && !options->ready_file) {
+            options->ready_file = argv[i + 1];
+        } else if (!strcmp(argv[i], "--awake-file") && !options->awake_file) {
+            options->awake_file = argv[i + 1];
+        } else if (!strcmp(argv[i], "--input")) {
+            if (!strcmp(argv[i + 1], "adapter")) options->mapped_input = true;
+            else if (!strcmp(argv[i + 1], "system")) options->mapped_input = false;
+            else return false;
+        } else {
+            return false;
+        }
+    }
+    return argc % 2 == 0 && options->app_dir && options->app_dir[0] == '/' &&
+           options->cookie_file && options->cookie_file[0] == '/' &&
+           options->ready_file && options->ready_file[0] == '/' &&
+           (!options->awake_file || options->awake_file[0] == '/');
+}
+
+int main(int argc, char **argv)
+{
+    App app = {0};
+    if (!parse_options(argc, argv, &app.options)) {
+        fprintf(stderr, "usage: weread-host --probe\n"
+                "       weread-host --run --app-dir DIR --cookie-file FILE "
+                "--ready-file FILE [--awake-file FILE] [--input system|adapter]\n");
+        return 2;
+    }
+    umask(0077);
+    if (!app.options.probe) {
+        struct sigaction action = {0};
+        action.sa_handler = on_signal;
+        sigemptyset(&action.sa_mask);
+        sigaction(SIGTERM, &action, NULL);
+        sigaction(SIGINT, &action, NULL);
+        sigaction(SIGUSR1, &action, NULL);
+        sigaction(SIGUSR2, &action, NULL);
+    }
+    if (!load_system_libraries()) return 1;
+    if (!api.gtk_init_check(NULL, NULL)) {
+        fprintf(stderr, "weread-host: GTK display unavailable\n");
+        return 1;
+    }
+    void *screen = api.gdk_screen_get_default();
+    if (!screen || api.gdk_screen_get_width(screen) <= 0 ||
+        api.gdk_screen_get_height(screen) <= 0) return 1;
+
+    app.view = api.webkit_web_view_new();
+    if (!app.view || !validate_webkit_signals()) return 1;
+    configure_view(app.view);
+    Object *session = api.webkit_get_default_session();
+    if (!session || !configure_session(session)) return 1;
+    if (app.options.probe) {
+        api.gtk_widget_destroy(app.view);
+        return 0;
+    }
+    if (!install_cookie_jar(session, app.options.cookie_file)) return 1;
+    app.diagnostics_marker = app_path(app.options.app_dir, "/diagnostics.enable");
+    app.diagnostics_log = app_path(app.options.app_dir, "/diagnostics.log");
+    app.adapter_source = read_adapter(app.options.app_dir);
+    if (!app.adapter_source) {
+        fprintf(stderr, "weread-host: reader adapter unavailable\n");
+        return 1;
+    }
+    if (!build_window(&app)) return 1;
+    if (app.options.mapped_input) app.fsr = fsr_input_new(on_fsr_turn, &app);
+
+    app.running = true;
+    api.g_timeout_add(150, poll_signals, &app);
+    api.g_timeout_add(500, poll_reader, &app);
+    api.gtk_widget_show_all(app.view);
+    api.gtk_widget_show(app.content_box);
+    api.gtk_widget_show(app.window);
+    api.gtk_window_present(app.window);
+    start_site_load(&app);
+    api.gtk_main();
+
+    app.running = false;
+    fsr_input_free(app.fsr);
+    app.fsr = NULL;
+    api.gtk_widget_destroy(app.menu);
+    api.gtk_widget_destroy(app.window);
+    if (app.ready) unlink(app.options.ready_file);
+    free(app.adapter_source);
+    free(app.diagnostics_marker);
+    free(app.diagnostics_log);
+    if (app.compat_requested) return EXIT_COMPAT_WINDOW;
+    return app.failed ? 1 : 0;
+}

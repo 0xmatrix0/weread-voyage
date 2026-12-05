@@ -3,6 +3,9 @@
 BIN_DIR=$(CDPATH='' cd "$(dirname "$0")" && pwd -P) || exit 1
 . "$BIN_DIR/common.sh"
 
+# Match the stock Voyage display when KUAL omits the X11 environment.
+export DISPLAY="${DISPLAY:-:0.0}"
+
 case "${1:-}" in
     normal|no-framework) mode=$1 ;;
     *) exit 2 ;;
