@@ -1,0 +1,9 @@
+/dist/
+.DS_Store
+__pycache__/
+*.py[cod]
+/extensions/weread-voyage/diagnostics.enable
+/extensions/weread-voyage/diagnostics.log
+/extensions/weread-voyage/pagepress.mode
+/extensions/weread-voyage/uninstall.request
+/extensions/weread-voyage/waf/runtime-config.js.new
