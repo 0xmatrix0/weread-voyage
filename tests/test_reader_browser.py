@@ -39,7 +39,7 @@ class ReaderBrowserTest(unittest.TestCase):
         result = re.search(r'<pre id="test-results">(.*?)</pre>', run.stdout, re.S)
         self.assertIsNotNone(result, "Browser test did not render its results")
         checks = json.loads(html.unescape(result.group(1)))
-        self.assertEqual(len(checks), 5)
+        self.assertEqual(len(checks), 8)
         for check in checks:
             with self.subTest(check=check["name"]):
                 self.assertTrue(check["passed"], check.get("error"))

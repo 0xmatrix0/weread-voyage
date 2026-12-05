@@ -17,15 +17,18 @@
         "[class*='modal']", "[class*='Modal']", "[class*='dialog']", "[class*='Dialog']",
         "[class*='popup']", "[class*='Popup']", "[class*='popover']", "[class*='Popover']",
         "[class*='contextMenu']", "[class*='context-menu']", "[class*='selectionMenu']",
-        "[class*='overlay']", "[class*='Overlay']", "[class*='drawer']", "[class*='Drawer']"
+        "[class*='drawer']", "[class*='Drawer']"
     ].join(",");
     var labels = {
-        bookshelf: ["书架", "返回书架", "回到书架", "我的书架", "bookshelf", "back to bookshelf", "library"],
-        contents: ["目录", "章节目录", "目录列表", "table of contents", "contents"],
-        previous: ["上一页", "上一頁", "前一页", "previous page", "prev page"],
-        next: ["下一页", "下一頁", "后一页", "next page"]
+        bookshelf: ["书架", "書架", "返回书架", "返回書架", "回到书架", "我的书架", "bookshelf", "back to bookshelf", "library"],
+        contents: ["目录", "目錄", "章节目录", "目录列表", "table of contents", "contents"],
+        previous: ["上一页", "上一頁", "上页", "上頁", "前一页", "previous page", "prev page"],
+        next: ["下一页", "下一頁", "下页", "下頁", "后一页", "next page"],
+        font: ["字体", "字體", "字号", "字体设置", "font", "font size"],
+        notes: ["笔记", "筆記", "notes"],
+        highlights: ["划线", "劃線", "highlights"]
     };
-    var actions = ["bookshelf", "contents", "previous", "next"];
+    var actions = ["bookshelf", "contents", "previous", "next", "font", "notes", "highlights"];
     var discoveryInterval = 1500;
 
     function attr(element, name) {
@@ -95,12 +98,24 @@
     }
 
     function disabled(element) {
-        return element.disabled || attr(element, "aria-disabled") === "true" ||
-            /(?:^|[\s_-])disabled(?:$|[\s_-])/i.test(attr(element, "class"));
+        if (!element) {
+            return true;
+        }
+        while (element && element.nodeType === 1) {
+            if (element.disabled || attr(element, "aria-disabled") === "true" ||
+                    /(?:^|[\s_-])disabled?(?:$|[\s_-])|Disabled?(?:$|[\s_-])/.test(attr(element, "class"))) {
+                return true;
+            }
+            element = element.parentNode;
+        }
+        return false;
     }
 
     function actionName(label) {
         var text = String(label || "").replace(/^\s+|\s+$/g, "").replace(/\s+/g, " ").toLowerCase();
+        if (/[\u3400-\u9fff]/.test(text)) {
+            text = text.replace(/\s/g, "");
+        }
         var i;
         var j;
         for (i = 0; i < actions.length; i += 1) {
@@ -113,35 +128,122 @@
         return null;
     }
 
+    function controlLabel(element) {
+        var name = actionName(attr(element, "aria-label")) ||
+            actionName(attr(element, "title")) || actionName(attr(element, "alt"));
+        if (name) {
+            return name;
+        }
+        var type = tag(element);
+        if (type === "input" && /^(button|submit)$/.test((element.type || "").toLowerCase())) {
+            return actionName(element.value);
+        }
+        // Only inspect small labels in a bounded, geometrically selected toolbar.
+        // Generic div/span controls may use delegated click listeners and no ARIA.
+        if (/^(button|a|div|span|td|li|label|b|strong|p|em|i|font)$/.test(type)) {
+            var text = "";
+            var children = element.childNodes;
+            if (children) {
+                var i;
+                for (i = 0; i < children.length; i += 1) {
+                    if (children[i].nodeType === 3) {
+                        var value = children[i].nodeValue || "";
+                        if (value.length > 48 - text.length) {
+                            return null;
+                        }
+                        text += value;
+                    }
+                }
+            } else if (!element.children.length) {
+                text = element.textContent || "";
+            }
+            if (!text && (type === "button" || type === "a")) {
+                text = element.textContent || "";
+            }
+            if (text.length <= 48) {
+                return actionName(text);
+            }
+        }
+        return null;
+    }
+
+    function controlCount(controls) {
+        var count = 0;
+        var i;
+        for (i = 0; i < actions.length; i += 1) {
+            if (controls[actions[i]]) {
+                count += 1;
+            }
+        }
+        return count;
+    }
+
+    function readingGroup(observed) {
+        var page = observed.previous || observed.next;
+        // Shelf pagination itself also has previous/next buttons. Require a
+        // reading-specific group before enabling any of its controls.
+        return (observed.contents && (observed.bookshelf || observed.font ||
+            observed.notes || observed.highlights || page)) ||
+            (observed.font && (observed.bookshelf || page)) ||
+            (observed.notes && observed.highlights && (observed.bookshelf || page));
+    }
+
+    function completeControls(controls) {
+        return !disabled(controls.bookshelf) && !disabled(controls.contents) &&
+            !!controls.previous && !!controls.next;
+    }
+
     function findControls(bar, ownHidden) {
         var controls = {};
         var ambiguous = {};
         var elements = bar.getElementsByTagName("*");
+        // Avoid traversing a document-sized subtree if a site uses a misleading class.
+        if (elements.length > 160) {
+            return null;
+        }
+        var matches = [];
         var i;
         for (i = 0; i < elements.length; i += 1) {
             var element = elements[i];
-            var name = actionName(attr(element, "aria-label")) ||
-                actionName(attr(element, "title")) ||
-                actionName(attr(element, "alt"));
-            var control = element;
-            if (!name && clickable(element)) {
-                // Read labels only from actionable elements inside a toolbar candidate.
-                name = actionName(tag(element) === "input" ? element.value : element.textContent);
-            }
-            if (!name) {
+            var name = controlLabel(element);
+            if (!name || !displayed(element, ownHidden ? bar : null) || (!ownHidden && !visible(element))) {
                 continue;
             }
-            while (control !== bar && !clickable(control)) {
-                control = control.parentNode;
+            // Prefer the actual actionable ancestor, but a label with delegated
+            // events is also a valid click target (the event bubbles).
+            var target = element;
+            var parent = element;
+            while (parent !== bar && !clickable(parent)) {
+                parent = parent.parentNode;
             }
-            if (control === bar || !displayed(control, ownHidden ? bar : null) ||
-                    (!ownHidden && !visible(control))) {
-                continue;
+            if (parent !== bar) {
+                target = parent;
+            }
+            matches.push({name: name, label: element, target: target});
+        }
+        for (i = 0; i < matches.length; i += 1) {
+            var match = matches[i];
+            var control = match.target;
+            name = match.name;
+            var j;
+            for (j = 0; j < matches.length; j += 1) {
+                if (matches[j].name !== name && control.contains(matches[j].label)) {
+                    // A shared delegated click parent is not an individual action.
+                    control = match.label;
+                    break;
+                }
             }
             if (controls[name] && controls[name] !== control) {
                 if (controls[name].contains(control)) {
                     control = controls[name];
                 } else if (!control.contains(controls[name])) {
+                    ambiguous[name] = true;
+                }
+            }
+            // Never route a click to a node representing two distinct actions.
+            for (j = 0; j < actions.length; j += 1) {
+                if (actions[j] !== name && controls[actions[j]] === control) {
+                    ambiguous[actions[j]] = true;
                     ambiguous[name] = true;
                 }
             }
@@ -152,44 +254,94 @@
                 delete controls[actions[i]];
             }
         }
-        // Require the entire navigation group before treating this as a reading toolbar.
-        if (!controls.bookshelf || !controls.contents || !controls.previous || !controls.next ||
-                disabled(controls.bookshelf) || disabled(controls.contents)) {
-            return null;
-        }
-        for (i = 0; i < actions.length; i += 1) {
-            var j;
-            for (j = i + 1; j < actions.length; j += 1) {
-                if (controls[actions[i]] === controls[actions[j]]) {
-                    return null;
-                }
-            }
-        }
         return controls;
     }
 
     function bottomBounds(document, bar) {
-        if (!visible(bar)) {
-            return null;
-        }
         var bounds = rect(bar);
         var size = viewport(document);
         var tolerance = Math.max(5, bounds.height / 5);
-        if (!size.height || !size.width || bounds.width < size.width / 2 ||
-                bounds.height > size.height / 3 || bounds.width < bounds.height * 2 ||
-                Math.abs(bounds.bottom - size.height) > tolerance) {
+        if (!size.height || !size.width || bounds.height <= 0 || bounds.width < size.width / 2 ||
+                bounds.height > size.height / 4 || bounds.width < bounds.height * 2 ||
+                bounds.top < size.height * 2 / 3 || bounds.bottom > size.height + tolerance ||
+                size.height - bounds.bottom > Math.max(tolerance, size.height / 10) || !displayed(bar)) {
             return null;
         }
         return bounds;
     }
 
-    function findToolbar(document, hiddenBar, hiddenBounds) {
-        var nodes = document.querySelectorAll(toolbarSelectors);
+    function toolbarNodes(document, hiddenBar) {
+        var named = document.querySelectorAll(toolbarSelectors);
+        var nodes = [];
+        function add(element, source) {
+            var i;
+            for (i = 0; i < nodes.length; i += 1) {
+                if (nodes[i].bar === element) {
+                    return;
+                }
+            }
+            if (element && element !== document.body && element !== document.documentElement) {
+                var bounds = element === hiddenBar ? null : bottomBounds(document, element);
+                if (bounds || element === hiddenBar) {
+                    nodes.push({bar: element, bounds: bounds, source: source});
+                }
+            }
+        }
+        var i;
+        for (i = 0; i < named.length; i += 1) {
+            add(named[i], "semantic");
+        }
+        if (hiddenBar) {
+            add(hiddenBar, "geometry");
+        }
+        // Probe only the bottom of the viewport. Ascending from those hits
+        // discovers plain div/span/table toolbars without walking the book DOM.
+        if (document.elementFromPoint) {
+            var size = viewport(document);
+            var offsets = [2, 12, size.height / 24, size.height / 12, size.height / 7];
+            var positions = [0.05, 0.25, 0.5, 0.75, 0.95];
+            var checked = [];
+            for (i = 0; i < offsets.length; i += 1) {
+                var j;
+                for (j = 0; j < positions.length; j += 1) {
+                    var element = document.elementFromPoint(Math.floor(size.width * positions[j]),
+                        Math.max(0, Math.floor(size.height - offsets[i])));
+                    while (element && element !== document.body && element !== document.documentElement) {
+                        if (checked.indexOf(element) !== -1) {
+                            break;
+                        }
+                        checked.push(element);
+                        add(element, "geometry");
+                        element = element.parentNode;
+                    }
+                }
+            }
+        }
+        return nodes;
+    }
+
+    function wrapsOnly(parent, child) {
+        while (parent !== child && parent.children.length === 1) {
+            parent = parent.children[0];
+        }
+        return parent === child;
+    }
+
+    function findToolbar(document, hiddenBar, hiddenBounds, summary) {
+        summary.candidateGroups = 0;
+        summary.matchedControls = 0;
+        var path = document.location && (document.location.pathname || document.location.href);
+        if (path && /\/(login|bookshelf|shelf|home)(?:\/|\?|#|$)/.test(path)) {
+            return null;
+        }
+        var nodes = toolbarNodes(document, hiddenBar);
+        summary.candidateGroups = Math.min(99, nodes.length);
         var found = null;
+        var candidates = [];
         var i;
         for (i = 0; i < nodes.length; i += 1) {
-            var element = nodes[i];
-            var bounds = element === hiddenBar ? hiddenBounds : bottomBounds(document, element);
+            var element = nodes[i].bar;
+            var bounds = element === hiddenBar ? hiddenBounds : nodes[i].bounds;
             if (!bounds) {
                 continue;
             }
@@ -197,11 +349,24 @@
             if (!controls) {
                 continue;
             }
-            if (found && !found.bar.contains(element) && !element.contains(found.bar)) {
-                return null;
+            var count = controlCount(controls);
+            summary.matchedControls = Math.max(summary.matchedControls, count);
+            if (count < 2 || !readingGroup(controls)) {
+                continue;
             }
-            if (!found || found.bar.contains(element)) {
-                found = {bar: element, bounds: bounds, controls: controls};
+            var candidate = {bar: element, bounds: bounds, controls: controls,
+                source: nodes[i].source, count: count};
+            candidates.push(candidate);
+            if (!found || candidate.count > found.count ||
+                    (candidate.count === found.count &&
+                    ((found.bar.contains(element) && !wrapsOnly(found.bar, element)) ||
+                    (element.contains(found.bar) && wrapsOnly(element, found.bar))))) {
+                found = candidate;
+            }
+        }
+        for (i = 0; found && i < candidates.length; i += 1) {
+            if (!found.bar.contains(candidates[i].bar) && !candidates[i].bar.contains(found.bar)) {
+                return null;
             }
         }
         return found;
@@ -216,6 +381,8 @@
         var current = bar;
         var best = null;
         var bestScore = 0;
+        var geometric = null;
+        var geometricAmbiguous = false;
         while (current.parentNode && current.parentNode.nodeType === 1) {
             var siblings = current.parentNode.children;
             var i;
@@ -225,15 +392,27 @@
                     continue;
                 }
                 var name = attr(sibling, "id") + " " + attr(sibling, "class");
-                if (tag(sibling) !== "main" && tag(sibling) !== "article" &&
-                        !/(reader|reading|content|paper|chapter|book.?page)/i.test(name)) {
-                    continue;
-                }
                 var area = rect(sibling);
                 var style = computed(sibling);
                 var bottom = area.bottom - lengthInPixels(style.paddingBottom);
                 if (area.height < size.height / 3 || area.width < size.width / 2 ||
                         area.top >= bounds.top || bottom < bounds.top - Math.max(5, bounds.height / 5)) {
+                    continue;
+                }
+                var semantic = tag(sibling) === "main" || tag(sibling) === "article" ||
+                    /(reader|reading|content|paper|chapter|book.?page)/i.test(name);
+                if (!semantic) {
+                    // Some Kindle pages use unlabelled layout divs. A unique large,
+                    // adjacent sibling may be tested by fold's geometric verification.
+                    if (/^(div|section|table|iframe|canvas)$/.test(tag(sibling)) &&
+                            area.top <= size.height / 3 &&
+                            (Math.abs(bottom - bounds.top) <= Math.max(5, bounds.height / 5) ||
+                            bottom >= bounds.bottom - Math.max(5, bounds.height / 5))) {
+                        if (geometric && geometric !== sibling) {
+                            geometricAmbiguous = true;
+                        }
+                        geometric = sibling;
+                    }
                     continue;
                 }
                 // Prefer a reading area whose edge is limited by the toolbar.
@@ -248,7 +427,7 @@
             }
             current = current.parentNode;
         }
-        return best;
+        return best || (!geometricAmbiguous ? geometric : null);
     }
 
     function usableBottom(element) {
@@ -296,10 +475,24 @@
         }
         var nodes = document.querySelectorAll(overlaySelectors);
         var size = viewport(document);
+        var barBounds = toolbar && visible(toolbar) ? rect(toolbar) : null;
         var i;
         for (i = 0; i < nodes.length; i += 1) {
             if (nodes[i] !== toolbar && visible(nodes[i])) {
                 var bounds = rect(nodes[i]);
+                var style = computed(nodes[i]);
+                if (style.pointerEvents === "none" && style.opacity === "0") {
+                    continue;
+                }
+                var role = attr(nodes[i], "role");
+                var explicit = tag(nodes[i]) === "dialog" || /^(dialog|alertdialog|menu|listbox)$/.test(role) ||
+                    attr(nodes[i], "aria-modal") === "true";
+                // Tool buttons may themselves have names like "fontPopupButton".
+                // A real open tool panel protrudes from the toolbar.
+                if (!explicit && barBounds && toolbar.contains(nodes[i]) &&
+                        bounds.top >= barBounds.top && bounds.bottom <= barBounds.bottom) {
+                    continue;
+                }
                 if (bounds.right > 0 && bounds.left < size.width &&
                         bounds.bottom > 0 && bounds.top < size.height) {
                     return true;
@@ -313,6 +506,8 @@
         options = options || {};
         var toolbar = null;
         var controls = null;
+        var recognition = "none";
+        var scanSummary = {candidateGroups: 0, matchedControls: 0};
         var readingArea = null;
         var hiddenBar = null;
         var hiddenBounds = null;
@@ -455,13 +650,17 @@
                 recognized: !!toolbar,
                 toolbarVisible: !!toolbar && !hiddenBar && visible(toolbar),
                 reason: reason,
+                recognition: recognition,
+                matchedControls: controls ? controlCount(controls) : scanSummary.matchedControls,
+                candidateGroups: scanSummary.candidateGroups,
                 canBookshelf: !!controls && !disabled(controls.bookshelf),
                 canContents: !!controls && !disabled(controls.contents),
-                canPageTurn: !!controls && !!readingArea && !requestedVisible &&
+                canPageTurn: !!controls && !requestedVisible &&
                     (!disabled(controls.previous) || !disabled(controls.next))
             };
             var key = [state.recognized, state.toolbarVisible, state.reason,
-                state.canBookshelf, state.canContents, state.canPageTurn].join(":");
+                state.recognition, state.matchedControls, state.candidateGroups, state.canBookshelf, state.canContents,
+                state.canPageTurn].join(":");
             if (key !== priorStatus) {
                 priorStatus = key;
                 if (typeof options.onStatus === "function") {
@@ -486,15 +685,12 @@
             var i;
             for (i = 0; i < actions.length; i += 1) {
                 var element = controls[actions[i]];
-                if (!toolbar.contains(element) || !displayed(element, hiddenBar) ||
-                        (!hiddenBar && !visible(element))) {
+                if (element && (!toolbar.contains(element) || !displayed(element, hiddenBar) ||
+                        (!hiddenBar && !visible(element)))) {
                     return null;
                 }
             }
-            if (disabled(controls.bookshelf) || disabled(controls.contents)) {
-                return null;
-            }
-            return {bar: toolbar, bounds: bounds, controls: controls};
+            return {bar: toolbar, bounds: bounds, controls: controls, source: recognition};
         }
 
         function refresh(force) {
@@ -508,6 +704,7 @@
                     restore();
                     toolbar = null;
                     controls = null;
+                    recognition = "none";
                     readingArea = null;
                     requestedVisible = false;
                     collapseAfter = 0;
@@ -524,15 +721,16 @@
                     now - lastDiscovery >= discoveryInterval || (!!toolbar && !candidate);
                 if (discovering) {
                     lastDiscovery = now;
-                    candidate = findToolbar(document, hiddenBar, hiddenBounds);
+                    candidate = findToolbar(document, hiddenBar, hiddenBounds, scanSummary);
                 }
                 if (hiddenBar && (!candidate || hiddenBar !== candidate.bar)) {
                     restore();
-                    candidate = findToolbar(document, null, null);
+                    candidate = findToolbar(document, null, null, scanSummary);
                 }
                 if (!candidate) {
                     toolbar = null;
                     controls = null;
+                    recognition = "none";
                     readingArea = null;
                     requestedVisible = false;
                     collapseAfter = 0;
@@ -546,6 +744,7 @@
                 }
                 toolbar = candidate.bar;
                 controls = candidate.controls;
+                recognition = candidate.source;
                 if (discovering || (readingArea && (!isInDocument(document, readingArea) || !visible(readingArea)))) {
                     readingArea = readingRegion(toolbar, candidate.bounds, viewport(document));
                 }
@@ -556,8 +755,13 @@
                 if (requestedVisible) {
                     restore();
                     reason = "toolbar-shown";
+                } else if (hiddenBar && !completeControls(controls)) {
+                    restore();
+                    reason = "controls-incomplete";
                 } else if (hiddenBar) {
                     reason = "toolbar-folded";
+                } else if (!completeControls(controls)) {
+                    reason = "controls-incomplete";
                 } else if (failedBar === toolbar && !discovering) {
                     reason = "layout-unconfirmed";
                 } else if (hasOverlay(document, toolbar)) {
@@ -572,6 +776,7 @@
                 restore();
                 toolbar = null;
                 controls = null;
+                recognition = "none";
                 readingArea = null;
                 reason = "adapter-unavailable";
                 return status();
@@ -583,7 +788,7 @@
         function invoke(name) {
             refresh(true);
             try {
-                if (!controls || ((!readingArea || requestedVisible) && (name === "next" || name === "previous")) ||
+                if (!controls || (requestedVisible && (name === "next" || name === "previous")) ||
                         hasOverlay(document, toolbar)) {
                     return false;
                 }
@@ -611,6 +816,9 @@
             if (!toolbar || hasOverlay(document, toolbar)) {
                 return false;
             }
+            if (!hiddenBar && !requestedVisible) {
+                return visible(toolbar);
+            }
             requestedVisible = true;
             collapseAfter = 0;
             restore();
@@ -636,7 +844,7 @@
             }
             var element = event.target;
             while (element && element !== toolbar && element.nodeType === 1) {
-                if (clickable(element) && !disabled(element)) {
+                if ((clickable(element) || controlLabel(element)) && !disabled(element)) {
                     collapseAfter = Date.now() + 300;
                     break;
                 }
@@ -659,7 +867,7 @@
             canTurnPage: function () {
                 try {
                     refresh();
-                    return !disposed && !!controls && !!readingArea && !requestedVisible && !hasOverlay(document, toolbar) &&
+                    return !disposed && !!controls && !requestedVisible && !hasOverlay(document, toolbar) &&
                         (!disabled(controls.previous) || !disabled(controls.next));
                 } catch (ignored) {
                     return false;
@@ -678,6 +886,7 @@
                     restore();
                     toolbar = null;
                     controls = null;
+                    recognition = "none";
                     readingArea = null;
                     disposed = true;
                 }

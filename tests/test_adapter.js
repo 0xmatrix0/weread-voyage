@@ -139,7 +139,7 @@ function matches(element, selector) {
     return operator === "*=" ? actual.includes(value) : actual === value;
 }
 
-function fixture(layoutMode = "anchored") {
+function fixture(layoutMode = "anchored", generic = false) {
     const document = new EventTarget();
     document.location = {href: "https://ink.weread.qq.com/reader/test-a"};
     document.selection = {rangeCount: 0};
@@ -172,12 +172,14 @@ function fixture(layoutMode = "anchored") {
             .filter(element => selectors.split(",").some(selector => matches(element, selector)));
     };
 
-    const region = document.body.append(new Element(document, "main", {class: "readerContent"},
+    const region = document.body.append(new Element(document, generic ? "div" : "main",
+        generic ? {} : {class: "readerContent"},
         () => [0, 0, 768, layoutMode === "anchored" ?
             1024 - Number.parseFloat(document.defaultView.getComputedStyle(region).bottom) :
             (layoutMode === "overlaid" ? 1024 : 974)], {position: "absolute"}));
     region.style.setProperty("bottom", "50px", "important");
-    const toolbar = document.body.append(new Element(document, "footer", {class: "readerToolbar"},
+    const toolbar = document.body.append(new Element(document, generic ? "div" : "footer",
+        generic ? {} : {class: "readerToolbar"},
         [0, 974, 768, 1024], {position: "fixed"}));
     const controls = {};
     [
@@ -187,9 +189,22 @@ function fixture(layoutMode = "anchored") {
         ["next", "下一页"],
         ["font", "字体"]
     ].forEach(([action, label], index) => {
-        controls[action] = toolbar.append(new Element(document, "button", {"aria-label": label},
-            [index * 100, 974, index * 100 + 100, 1024]));
+        const bounds = [index * 100, 974, index * 100 + 100, 1024];
+        if (generic) {
+            const wrapper = toolbar.append(new Element(document, "div", {}, bounds));
+            controls[action] = wrapper.append(new Element(document, "span", {}, bounds));
+            controls[action].textContent = label;
+        } else {
+            controls[action] = toolbar.append(new Element(document, "button", {"aria-label": label}, bounds));
+        }
     });
+    if (generic) {
+        document.elementFromPoint = (x, y) => document.body.getElementsByTagName("*").reverse()
+            .find(element => {
+                const box = element.getBoundingClientRect();
+                return x >= box.left && x < box.right && y >= box.top && y < box.bottom;
+            }) || document.body;
+    }
 
     let time = 0;
     const statuses = [];
@@ -259,7 +274,7 @@ test("can fold a floating toolbar when the reading region already covers the scr
     assert.equal(region.style.getPropertyValue("bottom"), "50px");
 });
 
-test("does not infer page turns from incomplete, hidden or ambiguous toolbar controls", () => {
+test("keeps partial controls independent and preserves the official toolbar", () => {
     for (const missing of ["missing", "hidden", "ambiguous"]) {
         const {adapter, toolbar, controls, document} = fixture();
         if (missing === "missing") {
@@ -269,11 +284,77 @@ test("does not infer page turns from incomplete, hidden or ambiguous toolbar con
         } else {
             toolbar.append(new Element(document, "button", {"title": "目录"}, [600, 974, 710, 1024]));
         }
-        assert.equal(adapter.refresh().recognized, false);
+        const state = adapter.refresh();
+        assert.equal(state.recognized, true);
+        assert.equal(state.reason, "controls-incomplete");
+        assert.equal(state.canBookshelf, true);
+        assert.equal(state.canContents, false);
+        assert.equal(state.canPageTurn, true);
         assert.equal(toolbar.style.getPropertyValue("display"), "");
-        assert.equal(adapter.turnPage("next"), false);
-        assert.equal(controls.next.clicks, 0);
+        assert.equal(adapter.bookshelf(), true);
+        assert.equal(adapter.contents(), false);
+        assert.equal(adapter.turnPage("next"), true);
+        assert.equal(controls.next.clicks, 1);
     }
+});
+
+test("recognizes plain nested div/span labels in a bottom group with no role or class", () => {
+    const {adapter, toolbar, region, controls} = fixture("anchored", true);
+    const state = adapter.refresh();
+    assert.equal(state.recognition, "geometry");
+    assert.equal(state.matchedControls, 5);
+    assert.equal(state.reason, "toolbar-folded");
+    assert.equal(toolbar.style.getPropertyValue("display"), "none");
+    assert.equal(region.style.getPropertyValue("bottom"), "0px");
+    assert.equal(adapter.bookshelf(), true);
+    assert.equal(adapter.contents(), true);
+    assert.equal(adapter.turnPage("next"), true);
+    assert.equal(adapter.turnPage("previous"), true);
+    assert.equal(controls.next.clicks, 1);
+    assert.equal(controls.previous.clicks, 1);
+    assert.equal(adapter.showToolbar(), true);
+    assert.equal(adapter.hideToolbar(), true);
+});
+
+test("maps confirmed generic controls with unreclaimable or absent layout and rejects disabled targets", () => {
+    const {adapter, toolbar, controls, region, document} = fixture("static", true);
+    assert.equal(adapter.refresh().reason, "layout-unconfirmed");
+    assert.equal(adapter.canTurnPage(), true);
+    assert.equal(toolbar.style.getPropertyValue("display"), "");
+    controls.next.parentNode.attributes.class = "nextDisabled";
+    assert.equal(adapter.turnPage("next"), false);
+    assert.equal(adapter.turnPage("previous"), true);
+    document.body.remove(region);
+    assert.equal(adapter.turnPage("previous"), true);
+    assert.equal(adapter.contents(), true);
+});
+
+test("a missing direction or bookshelf leaves other identified controls available", () => {
+    const {adapter, toolbar, controls} = fixture();
+    toolbar.remove(controls.bookshelf);
+    toolbar.remove(controls.next);
+    const state = adapter.refresh();
+    assert.equal(state.recognized, true);
+    assert.equal(state.canBookshelf, false);
+    assert.equal(state.canContents, true);
+    assert.equal(state.canPageTurn, true);
+    assert.equal(adapter.bookshelf(), false);
+    assert.equal(adapter.contents(), true);
+    assert.equal(adapter.turnPage("next"), false);
+    assert.equal(adapter.turnPage("previous"), true);
+});
+
+test("shelf pagination and a login route cannot be mistaken for a reading group", () => {
+    const {adapter, toolbar, controls, document} = fixture();
+    toolbar.remove(controls.contents);
+    toolbar.remove(controls.font);
+    assert.equal(adapter.refresh().recognized, false);
+    assert.equal(adapter.turnPage("next"), false);
+    toolbar.append(controls.contents);
+    toolbar.append(controls.font);
+    document.location.href = "https://weread.qq.com/wrwebsimplenjlogic/login";
+    assert.equal(adapter.refresh(true).recognized, false);
+    assert.equal(adapter.turnPage("next"), false);
 });
 
 test("retains original styles when the page changes and rediscovers the replaced toolbar", () => {
@@ -330,15 +411,15 @@ test("protects disabled navigation, editing, selected text and modal interaction
     assert.equal(toolbar.style.getPropertyValue("display"), "none");
 });
 
-test("withdraws the fold when the reading region disappears without a URL change", () => {
+test("withdraws the fold independently of confirmed actions when layout changes", () => {
     const {document, region, toolbar, adapter} = fixture();
     assert.equal(adapter.refresh().reason, "toolbar-folded");
     document.body.remove(region);
     const state = adapter.refresh();
     assert.equal(state.reason, "layout-unconfirmed");
     assert.equal(state.toolbarVisible, true);
-    assert.equal(state.canPageTurn, false);
-    assert.equal(adapter.turnPage("next"), false);
+    assert.equal(state.canPageTurn, true);
+    assert.equal(adapter.turnPage("next"), true);
     assert.equal(toolbar.style.getPropertyValue("display"), "");
 });
 
@@ -353,6 +434,9 @@ test("polling reuses validated nodes and periodically checks for replaced or amb
     assert.equal(document.queries, queries);
     toolbar.append(new Element(document, "button", {title: "目录"}, [600, 974, 700, 1024]));
     advance(1000);
-    assert.equal(adapter.refresh().recognized, false);
+    const state = adapter.refresh();
+    assert.equal(state.recognized, true);
+    assert.equal(state.canContents, false);
+    assert.equal(state.reason, "controls-incomplete");
     assert.equal(toolbar.style.getPropertyValue("display"), "");
 });

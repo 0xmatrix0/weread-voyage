@@ -35,6 +35,27 @@
                 <button id="font">字体</button><button id="previous">上一页</button><button id="next">下一页</button>
             </footer></div>`;
     }
+    function anonymousFixture(reflow = true) {
+        const outer = reflow ? 'height:50px;flex-shrink:0;' :
+            'position:absolute;left:0;right:0;bottom:14px;height:50px;';
+        const body = reflow ? 'flex:1;' :
+            'position:absolute;top:0;left:0;right:0;height:calc(100% - 64px);';
+        document.body.innerHTML = `<div id="x-root" style="position:absolute;inset:0;display:flex;flex-direction:column;">
+            <div id="x-a" style="${body}"><p>合成文字</p></div>
+            <div id="x-b" style="${outer}"><div id="x-c" style="width:100%;height:100%;display:flex;">
+                <div id="x-shelf" style="flex:1"><span>返回书架</span></div>
+                <div id="x-contents" style="flex:1"><span>目 录</span></div>
+                <div id="x-font" style="flex:1"><span>字体</span></div>
+                <div id="x-previous" style="flex:1"><span>上一页</span></div>
+                <div id="x-next" style="flex:1"><span>下一页</span></div>
+            </div></div></div>`;
+        const calls = {};
+        node('x-c').addEventListener('click', event => {
+            const target = event.target.closest('#x-c > div');
+            if (target) calls[target.id] = (calls[target.id] || 0) + 1;
+        });
+        return calls;
+    }
     function node(id) { return document.getElementById(id); }
     function shown(element) { return getComputedStyle(element).display !== 'none'; }
     function bottom(element) { return element.getBoundingClientRect().bottom; }
@@ -95,6 +116,59 @@
         reader.dispose();
     });
 
+    record('anonymous div/span control group with delegated clicks and a wrapper is detected', () => {
+        const calls = anonymousFixture();
+        const area = node('x-a');
+        const bar = node('x-b');
+        const originalBottom = bottom(area);
+        const reader = WereadReader.create(document);
+        const state = reader.refresh();
+        check(state.recognition === 'geometry' && state.matchedControls === 5, 'geometry should locate anonymous labels');
+        check(state.reason === 'toolbar-folded' && !shown(bar), 'the reserved outer wrapper should fold');
+        check(bottom(area) - originalBottom >= 49, 'anonymous reading area should reflow');
+        check(reader.bookshelf() && calls['x-shelf'] === 1, 'delegated bookshelf must fire once');
+        check(reader.contents() && calls['x-contents'] === 1, 'delegated contents must fire once');
+        check(reader.turnPage('previous') && calls['x-previous'] === 1, 'delegated previous must fire once');
+        check(reader.turnPage('next') && calls['x-next'] === 1, 'delegated next must fire once');
+        check(reader.showToolbar() && shown(bar), 'more restores the anonymous original toolbar');
+        check(reader.hideToolbar() && !shown(bar), 'closing more restores folding');
+        reader.dispose();
+        check(shown(bar) && bottom(area) === originalBottom, 'original layout should be restored');
+    });
+
+    record('anonymous fixed-height layout retains its official controls and supports partial matches', () => {
+        const calls = anonymousFixture(false);
+        const area = node('x-a');
+        const bar = node('x-b');
+        const originalBottom = bottom(area);
+        const reader = WereadReader.create(document);
+        const state = reader.refresh();
+        check(state.recognized && state.reason === 'layout-unconfirmed', 'unreclaimable area must preserve the bar');
+        check(shown(bar) && bottom(area) === originalBottom, 'unconfirmed layout must be restored');
+        check(state.canPageTurn && reader.turnPage('next') && calls['x-next'] === 1, 'visible toolbar can still turn pages');
+        node('x-shelf').remove();
+        node('x-next').remove();
+        const partial = reader.refresh(true);
+        check(partial.reason === 'controls-incomplete' && partial.canContents && !partial.canBookshelf, 'menu actions must be independent');
+        check(reader.contents() && calls['x-contents'] === 1, 'remaining contents action should work');
+        check(!reader.bookshelf() && !reader.turnPage('next'), 'absent controls cannot be dispatched');
+        check(reader.turnPage('previous') && calls['x-previous'] === 1, 'remaining direction should work');
+        check(shown(bar) && bottom(area) === originalBottom, 'partial recognition must preserve official layout');
+        reader.dispose();
+    });
+
+    record('generic shelf pagination alone is never a reading toolbar', () => {
+        anonymousFixture();
+        node('x-shelf').remove();
+        node('x-contents').remove();
+        node('x-font').remove();
+        const reader = WereadReader.create(document);
+        const state = reader.refresh();
+        check(!state.recognized && state.matchedControls === 2 && !state.canPageTurn, 'pagination without reading tools must be ignored');
+        check(shown(node('x-b')) && !reader.turnPage('next'), 'shelf UI must remain untouched');
+        reader.dispose();
+    });
+
     record('real page controls respect DOM selection, edit focus and modal interactions', () => {
         fixture();
         let turns = 0;
@@ -130,26 +204,26 @@
         reader.dispose();
     });
 
-    fixture();
+    anonymousFixture();
     const reader = WereadReader.create(document);
     reader.refresh();
     reader.showToolbar();
-    node('font').onclick = () => {
+    node('x-font').addEventListener('click', () => {
         const dialog = document.createElement('div');
         dialog.id = 'font-dialog';
         dialog.setAttribute('role', 'dialog');
-        node('layout').appendChild(dialog);
-    };
-    node('font').click();
+        node('x-root').appendChild(dialog);
+    });
+    node('x-font').firstElementChild.click();
 
     setTimeout(() => {
         record('more toolbar stays visible through a tool dialog and folds on return to reading', () => {
             reader.refresh();
-            check(shown(node('toolbar')), 'tool dialog must preserve original toolbar');
+            check(shown(node('x-b')), 'tool dialog must preserve original toolbar');
             node('font-dialog').remove();
             check(reader.refresh().reason === 'toolbar-folded', 'closing dialog should fold toolbar');
             reader.dispose();
-            check(shown(node('toolbar')), 'dispose should show toolbar');
+            check(shown(node('x-b')), 'dispose should show toolbar');
         });
         const report = document.createElement('pre');
         report.id = 'test-results';
