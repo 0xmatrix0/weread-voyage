@@ -6,4 +6,7 @@ __pycache__/
 /extensions/weread-voyage/diagnostics.log
 /extensions/weread-voyage/pagepress.mode
 /extensions/weread-voyage/uninstall.request
+/extensions/weread-voyage/exit.request
+/extensions/weread-voyage/last-launch.txt
+/extensions/weread-voyage/last-launch.txt.new
 /extensions/weread-voyage/waf/runtime-config.js.new
