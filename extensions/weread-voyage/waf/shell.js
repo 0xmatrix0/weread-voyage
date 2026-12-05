@@ -1,0 +1,219 @@
+(function (root) {
+    'use strict';
+
+    var URL = 'https://ink.weread.qq.com/';
+    var LOAD_TIMEOUT_MS = 60000;
+    var APPEARANCE_DELAY_MS = 3000;
+
+    function createShell(window, document, native) {
+        var status = document.getElementById('status');
+        var note = document.getElementById('mode-note');
+        var more = document.getElementById('more');
+        var resume = document.getElementById('resume');
+        var retry = document.getElementById('retry');
+        var exit = document.getElementById('exit');
+        var created = false;
+        var creating = false;
+        var completedLoad = false;
+        var active = false;
+        var pendingGo = null;
+        var loadWatchdog = null;
+
+        function kindle() {
+            return window.kindle;
+        }
+
+        function chrome() {
+            return kindle() && kindle().chrome;
+        }
+
+        function report(message) {
+            status.textContent = message;
+        }
+
+        function clearWatchdog() {
+            if (loadWatchdog !== null) {
+                window.clearTimeout(loadWatchdog);
+                loadWatchdog = null;
+            }
+        }
+
+        function requestExit() {
+            clearWatchdog();
+            if (native.exit(kindle())) {
+                report('正在退出…');
+            } else {
+                report('无法关闭窗口，请使用系统主页或救援退出。');
+            }
+        }
+
+        function observeInitialLoad() {
+            clearWatchdog();
+            if (!completedLoad && active) {
+                // Start timing only once the platform explicitly reports a load.
+                // Firmware lacking callbacks can still show working web content.
+                loadWatchdog = window.setTimeout(function () {
+                    if (active && !completedLoad) {
+                        report('微信读书加载超时。');
+                        requestExit();
+                    }
+                }, LOAD_TIMEOUT_MS);
+            }
+        }
+
+        function setLoadCallbacks(api) {
+            try {
+                api.onContentStart = function () {
+                    observeInitialLoad();
+                };
+                api.onContentProgress = function (progress) {
+                    if (progress === 1) {
+                        completedLoad = true;
+                        clearWatchdog();
+                    } else if (typeof progress === 'number' && progress > 0 && progress < 1) {
+                        observeInitialLoad();
+                    }
+                };
+            } catch (error) {
+                // Callback registration is optional on older firmware.
+            }
+        }
+
+        function revealContent() {
+            if (native.displayContent(kindle(), true)) {
+                report('阅读中。请使用微信读书原有工具栏。');
+                return true;
+            }
+            report('此固件无法切换阅读窗口，请退出后重新打开。');
+            return false;
+        }
+
+        function createHeader(api) {
+            if (typeof api.createHeader !== 'function') {
+                return;
+            }
+            // The URI is always local to the WAF. Never derive it from a website.
+            var uri = 'header.html';
+            if (window.location.protocol === 'file:') {
+                uri = window.location.href.replace(/[^/]*$/, 'header.html');
+            }
+            try {
+                api.createHeader(uri, 40, true);
+            } catch (error) {
+                // Header support differs across firmware versions. System chrome
+                // remains in place, and the supervisor has an independent exit.
+            }
+        }
+
+        function open() {
+            active = true;
+            if (created || creating) {
+                return;
+            }
+            var api = chrome();
+            if (!api || typeof api.createContentWindow !== 'function') {
+                report('此固件无法打开独立内容窗口。');
+                retry.hidden = false;
+                resume.disabled = true;
+                return;
+            }
+
+            creating = true;
+            retry.hidden = true;
+            resume.disabled = true;
+            report('正在打开微信读书…');
+            try {
+                setLoadCallbacks(api);
+                // Mesquite owns both the renderer and the app-specific cookie jar.
+                // The official site stays in its ordinary, isolated content window.
+                if (api.createContentWindow(URL) === false) {
+                    throw new Error('Content window creation failed');
+                }
+                created = true;
+                createHeader(api);
+                if (typeof api.setTitleBar === 'function') {
+                    try {
+                        api.setTitleBar('', '页航');
+                    } catch (error) {
+                        // Retain normal system chrome when title control is absent.
+                    }
+                }
+                more.disabled = typeof api.setContentWinDisplay !== 'function';
+                resume.disabled = more.disabled;
+                report('请使用微信读书原有的书架、目录及底部工具栏。');
+            } catch (error) {
+                clearWatchdog();
+                report('无法打开微信读书，请检查网络或退出重试。');
+                retry.hidden = created;
+            } finally {
+                creating = false;
+            }
+        }
+
+        function go() {
+            if (pendingGo !== null) {
+                window.clearTimeout(pendingGo);
+                pendingGo = null;
+            }
+            open();
+        }
+
+        function pause() {
+            active = false;
+            clearWatchdog();
+        }
+
+        function unload() {
+            pause();
+            if (pendingGo !== null) {
+                window.clearTimeout(pendingGo);
+                pendingGo = null;
+            }
+        }
+
+        function bind() {
+            var config = window.WereadVoyageConfig || {};
+            note.textContent = config.pagePressMode === 'mapped' ?
+                '该窗口无法确认阅读状态，映射翻页已暂停。请使用触屏。' :
+                '压感翻页由系统处理。';
+
+            resume.addEventListener('click', revealContent, false);
+            more.addEventListener('click', revealContent, false);
+            retry.addEventListener('click', open, false);
+            exit.addEventListener('click', requestExit, false);
+
+            window.addEventListener('unload', unload, false);
+            if (window.Kindle && typeof window.Kindle.use === 'function') {
+                try {
+                    window.Kindle.use(function (services) {
+                        var manager = services && services.applicationManager;
+                        if (manager && typeof manager.addEventListener === 'function') {
+                            manager.addEventListener('go', go);
+                            manager.addEventListener('pause', pause);
+                            manager.addEventListener('unload', unload);
+                        } else {
+                            go();
+                        }
+                    });
+                } catch (error) {
+                    go();
+                }
+                // Some firmware delivers go before the listener becomes ready. An
+                // idempotent local retry also handles direct WAF startup.
+                if (!created) {
+                    pendingGo = window.setTimeout(go, APPEARANCE_DELAY_MS);
+                }
+            } else {
+                go();
+            }
+        }
+
+        return { bind: bind, go: go, pause: pause, unload: unload };
+    }
+
+    if (typeof module === 'object' && module.exports) {
+        module.exports = { createShell: createShell };
+    } else {
+        createShell(root, root.document, root.WereadVoyageNative).bind();
+    }
+}(this));

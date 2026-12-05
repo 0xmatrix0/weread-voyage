@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>页航</title>
+    <link rel="stylesheet" href="shell.css">
+    <script src="/var/local/mesquite/shared/javascripts/Kindle.js"></script>
+    <script src="/var/local/mesquite/shared/javascripts/logging.js"></script>
+    <script src="/var/local/mesquite/shared/javascripts/eventing.js"></script>
+    <script src="/var/local/mesquite/shared/javascripts/object.js"></script>
+    <script src="/var/local/mesquite/shared/javascripts/storage.js"></script>
+    <script src="/var/local/mesquite/shared/javascripts/applicationManager.js"></script>
+</head>
+<body class="shell">
+    <div class="toolbar" role="navigation" aria-label="阅读菜单">
+        <button id="bookshelf" type="button" disabled>书架</button>
+        <button id="contents" type="button" disabled>目录</button>
+        <button id="more" type="button" disabled>更多</button>
+        <button id="exit" type="button">退出阅读</button>
+    </div>
+    <main class="message-area">
+        <h1>页航</h1>
+        <p id="status" role="status">正在打开微信读书…</p>
+        <p id="mode-note" class="detail"></p>
+        <button id="resume" type="button" disabled>返回阅读</button>
+        <button id="retry" type="button" hidden>打开微信读书</button>
+    </main>
+    <script src="runtime-config.js"></script>
+    <script src="native-controls.js"></script>
+    <script src="shell.js"></script>
+</body>
+</html>
