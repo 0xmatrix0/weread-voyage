@@ -15,11 +15,38 @@ if ! unregister_app; then
     notice "WeRead: unregister failed"
     exit 1
 fi
-# Delete only data created by our optional native host.
-if ! rm -f "$DATA_DIR/cookies.txt"; then
-    notice "WeRead: cookie cleanup failed"
+# The GTK host stores its cookies and certificate cache under our private
+# directory. Never follow a replacement parent link or accept a broader path
+# such as /var/local, where the system certificate database is located.
+cleanup_private_data() {
+    case "$DATA_DIR" in
+        /*/weread-voyage) ;;
+        *) return 1 ;;
+    esac
+    [ ! -L "$DATA_DIR" ] || return 1
+    [ -e "$DATA_DIR" ] || return 0
+    [ -d "$DATA_DIR" ] || return 1
+    (
+        CDPATH='' cd "$DATA_DIR" || exit 1
+        case "$(pwd -P)" in
+            /*/weread-voyage) ;;
+            *) exit 1 ;;
+        esac
+        rm -f cookies.txt || exit 1
+        # A cache link is unlinked; rm -rf never follows links encountered
+        # inside the cache directory.
+        if [ -L certman ]; then
+            rm -f certman
+        else
+            rm -rf certman
+        fi
+    ) || return 1
+    rmdir "$DATA_DIR" 2>/dev/null || :
+}
+
+if ! cleanup_private_data; then
+    notice "WeRead: private data cleanup failed"
     exit 1
 fi
-rmdir "$DATA_DIR" 2>/dev/null || :
 rm -f "$APP_DIR/uninstall.request" || exit 1
 notice "WeRead: uninstall complete"

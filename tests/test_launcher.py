@@ -188,12 +188,13 @@ class LauncherTests(unittest.TestCase):
         self.run_dir = self.root / "run"
         self.session = self.run_dir / "session"
         self.db = self.root / "appreg.db"
+        self.data = self.root / "private" / "weread-voyage"
         self.env = {
             **os.environ,
             "PATH": str(self.mocks) + os.pathsep + os.environ["PATH"],
             "TEST_ROOT": str(self.root),
             "WEREAD_RUN_DIR": str(self.run_dir),
-            "WEREAD_DATA_DIR": str(self.root / "data"),
+            "WEREAD_DATA_DIR": str(self.data),
             "WEREAD_APPREG": str(self.db),
             "WEREAD_PROC_DIR": str(self.root / "proc"),
             "WEREAD_POLL_SECONDS": ".1",
@@ -362,6 +363,53 @@ class LauncherTests(unittest.TestCase):
                 [("other.app", "command", "unchanged")],
             )
 
+    def test_uninstall_removes_only_private_certificate_cache(self):
+        stock = self.root / "stock" / "certman"
+        stock.mkdir(parents=True)
+        (stock / "revoked.db").write_text("system")
+        cache = self.data / "certman"
+        cache.mkdir(parents=True)
+        (cache / "private.db").write_text("private")
+        (cache / "nested-link").symlink_to(stock, target_is_directory=True)
+        (self.data / "cookies.txt").write_text("cookie")
+        self.run_script("uninstall.sh")
+        self.assertFalse(self.data.exists())
+        self.assertEqual((stock / "revoked.db").read_text(), "system")
+
+    def test_uninstall_unlinks_cache_symlink_without_following_it(self):
+        stock = self.root / "stock" / "certman"
+        stock.mkdir(parents=True)
+        (stock / "revoked.db").write_text("system")
+        self.data.mkdir(parents=True)
+        (self.data / "certman").symlink_to(stock, target_is_directory=True)
+        self.run_script("uninstall.sh")
+        self.assertFalse(self.data.exists())
+        self.assertEqual((stock / "revoked.db").read_text(), "system")
+
+    def test_uninstall_rejects_data_parent_symlink(self):
+        stock = self.root / "stock"
+        (stock / "certman").mkdir(parents=True)
+        (stock / "certman/revoked.db").write_text("system")
+        (stock / "cookies.txt").write_text("system-cookie")
+        self.data.parent.mkdir()
+        self.data.symlink_to(stock, target_is_directory=True)
+        result = self.run_script("uninstall.sh", check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue((self.app / "uninstall.request").exists())
+        self.assertTrue(self.data.is_symlink())
+        self.assertEqual((stock / "certman/revoked.db").read_text(), "system")
+        self.assertEqual((stock / "cookies.txt").read_text(), "system-cookie")
+
+    def test_uninstall_rejects_broader_data_parent(self):
+        stock = self.root / "stock"
+        (stock / "certman").mkdir(parents=True)
+        (stock / "certman/revoked.db").write_text("system")
+        self.env["WEREAD_DATA_DIR"] = str(stock)
+        result = self.run_script("uninstall.sh", check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue((self.app / "uninstall.request").exists())
+        self.assertEqual((stock / "certman/revoked.db").read_text(), "system")
+
     def test_power_events_restore_input_and_request_emergency_exit(self):
         self.run_script("launch.sh", "normal")
         self.ready()
@@ -407,7 +455,7 @@ class LauncherTests(unittest.TestCase):
         self.ready()
         self.run_script("exit.sh")
         self.completed()
-        cookie = self.root / "data/cookies.txt"
+        cookie = self.data / "cookies.txt"
         cookie.write_text("test-cookie")
         self.run_script("launch.sh", "normal")
         self.wait_for(lambda: self.events().count("input enable") == 2)
