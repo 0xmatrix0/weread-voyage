@@ -34,6 +34,52 @@ void fsr_input_free(FsrInput *input)
     (void)input;
 }
 
+struct Frontlight { int unused; };
+static struct Frontlight fake_frontlight;
+static bool light_available = true;
+static int light_level = 12;
+static int light_steps, light_sets, light_writes;
+static FrontlightResult light_write_result = FRONTLIGHT_OK;
+
+Frontlight *frontlight_new(void)
+{
+    return &fake_frontlight;
+}
+void frontlight_free(Frontlight *light)
+{
+    (void)light;
+}
+FrontlightResult frontlight_read(Frontlight *light, int *level)
+{
+    if (!light || !light_available) return FRONTLIGHT_UNAVAILABLE;
+    *level = light_level;
+    return FRONTLIGHT_OK;
+}
+static FrontlightResult fake_light_write(int target, int *level)
+{
+    if (!light_available || light_write_result == FRONTLIGHT_UNAVAILABLE)
+        return FRONTLIGHT_UNAVAILABLE;
+    if (target != light_level) ++light_writes;
+    if (light_write_result == FRONTLIGHT_OK) light_level = target;
+    *level = light_level;
+    return light_write_result;
+}
+FrontlightResult frontlight_set(Frontlight *light, int target, int *level)
+{
+    assert(light == &fake_frontlight);
+    ++light_sets;
+    return fake_light_write(target, level);
+}
+FrontlightResult frontlight_step(Frontlight *light, int delta, int *level)
+{
+    assert(light == &fake_frontlight);
+    ++light_steps;
+    int target = light_level + delta;
+    if (target < FRONTLIGHT_MIN_LEVEL || target > FRONTLIGHT_MAX_LEVEL)
+        target = light_level;
+    return fake_light_write(target, level);
+}
+
 static int main_frame_value, sub_frame_value;
 static int decision_used, decision_ignored, evaluations, loads;
 static const char *request_uri, *view_uri, *frame_uri;
@@ -46,7 +92,12 @@ static bool document_ready;
 static int view_load_status;
 static bool menu_availability[3];
 static bool action_result = true;
-static int test_widgets[16];
+static int test_widgets[24];
+static int notebook_page;
+static bool brightness_sensitive[3];
+static char brightness_markup[128];
+static double brightness_slider_value;
+static int brightness_slider_width = 432;
 static int forwarded_types[16], forwarded_count;
 static Widget *sized_widgets[8];
 static int sized_widths[8], sized_heights[8], size_count;
@@ -168,6 +219,30 @@ static void widget_sensitive(Widget *widget, Bool sensitive)
     for (size_t i = 0; i < 3; ++i) {
         if (widget == &test_widgets[i]) menu_sensitivity[i] = sensitive;
     }
+    if (widget == &test_widgets[17]) brightness_sensitive[0] = sensitive;
+    if (widget == &test_widgets[18]) brightness_sensitive[1] = sensitive;
+    if (widget == &test_widgets[22]) brightness_sensitive[2] = sensitive;
+}
+static void set_notebook_page(Widget *widget, int page)
+{
+    (void)widget;
+    notebook_page = page;
+}
+static void label_markup(Widget *widget, const char *markup)
+{
+    (void)widget;
+    snprintf(brightness_markup, sizeof(brightness_markup), "%s", markup);
+}
+static void range_value(Widget *widget, double value)
+{
+    (void)widget;
+    brightness_slider_value = value;
+}
+static void widget_allocation(Widget *widget, Allocation *allocation)
+{
+    (void)widget;
+    allocation->width = brightness_slider_width;
+    allocation->height = MENU_HEIGHT;
 }
 static void set_window_title(Widget *widget, const char *title)
 {
@@ -305,6 +380,10 @@ static void configure_stubs(void)
     api.JSValueIsBoolean = js_is_boolean;
     api.JSValueToBoolean = js_to_boolean;
     api.gtk_widget_set_sensitive = widget_sensitive;
+    api.gtk_notebook_set_current_page = set_notebook_page;
+    api.gtk_label_set_markup = label_markup;
+    api.gtk_range_set_value = range_value;
+    api.gtk_widget_get_allocation = widget_allocation;
     api.gtk_window_set_title = set_window_title;
     api.gtk_widget_get_window = widget_window;
     api.gdk_window_raise = raise_window;
@@ -570,6 +649,7 @@ static void setup_menu_app(App *app)
 {
     app->view = &main_frame_value;
     app->menu = &test_widgets[6];
+    app->menu_pages = &test_widgets[14];
     app->menu_handle = &test_widgets[7];
     app->menu_close = &test_widgets[8];
     app->menu_exit = &test_widgets[9];
@@ -723,6 +803,108 @@ static void test_hotspot(void)
     assert(sized_widgets[1] == app.hotspot && sized_widths[1] == 800 && sized_heights[1] == 200);
     assert(sized_widgets[2] == app.menu && sized_heights[2] == MENU_HEIGHT);
     assert(sized_widgets[3] == app.handle_box && sized_widths[3] == HANDLE_WIDTH);
+}
+
+static void test_brightness_panel(void)
+{
+    App app = {0};
+    setup_menu_app(&app);
+    app.menu_brightness = &test_widgets[15];
+    app.brightness_back = &test_widgets[16];
+    app.brightness_minus = &test_widgets[17];
+    app.brightness_plus = &test_widgets[18];
+    app.brightness_exit = &test_widgets[19];
+    app.brightness_label = &test_widgets[20];
+    app.brightness_track = &test_widgets[21];
+    app.brightness_scale = &test_widgets[22];
+    app.loaded = true;
+    app.options.mapped_input = true;
+    app.options.awake_file = "/";
+    light_available = true;
+    light_level = 12;
+    light_steps = light_sets = light_writes = 0;
+    light_write_result = FRONTLIGHT_OK;
+
+    show_menu(&app);
+    on_menu_action(app.menu_brightness, &app);
+    assert(app.menu_open && app.brightness_open && notebook_page == 1 && reader_above);
+    assert(app.brightness_known && app.brightness_level == 12);
+    assert(strstr(brightness_markup, "12/24") && brightness_slider_value == 12);
+    assert(brightness_sensitive[0] && brightness_sensitive[1] && brightness_sensitive[2]);
+    assert(light_writes == 0);
+
+    on_brightness_action(app.brightness_minus, &app);
+    assert(light_steps == 1 && app.brightness_level == 11 && light_writes == 1);
+    on_brightness_action(app.brightness_plus, &app);
+    assert(light_steps == 2 && app.brightness_level == 12 && light_writes == 2);
+
+    ButtonEvent press = pointer_event(GDK_BUTTON_PRESS, 100, 108, 20);
+    ButtonEvent motion = pointer_event(3, 200, 324, 20);
+    ButtonEvent release = pointer_event(GDK_BUTTON_RELEASE, 300, 324, 20);
+    assert(on_brightness_press(app.brightness_track, &press, &app));
+    assert(app.brightness_dragging && brightness_slider_value == 6 && light_sets == 0);
+    assert(strstr(brightness_markup, "预览"));
+    assert(on_brightness_motion(app.brightness_track, &motion.pointer, &app));
+    assert(brightness_slider_value == 18 && light_sets == 0 && light_writes == 2);
+    assert(on_brightness_release(app.brightness_track, &release, &app));
+    assert(!app.brightness_dragging && app.brightness_level == 18);
+    assert(light_sets == 1 && light_writes == 3 && strstr(brightness_markup, "18/24"));
+    assert(on_brightness_release(app.brightness_track, &release, &app));
+    assert(light_sets == 1); /* A duplicate release cannot write again. */
+
+    /* PagePress stays blocked for the whole child panel. */
+    evaluations = 0;
+    KeyEvent key = {0};
+    key.keyval = GDK_PAGE_DOWN;
+    key.time = 1000;
+    assert(on_key_press(NULL, &key, &app));
+    key.time++;
+    assert(on_key_release(NULL, &key, &app));
+    assert(evaluations == 0 && app.brightness_open);
+
+    on_brightness_action(app.brightness_back, &app);
+    assert(app.menu_open && !app.brightness_open && notebook_page == 0 && reader_above);
+    on_menu_action(app.menu_brightness, &app);
+    assert(app.brightness_open && app.brightness_level == 18);
+    assert(on_reader_area_press(app.reader_area, NULL, &app));
+    assert(on_reader_area_release(app.reader_area, NULL, &app));
+    assert(!app.menu_open && !app.brightness_open && notebook_page == 0);
+    show_menu(&app);
+    assert(app.menu_open && !app.brightness_open && notebook_page == 0);
+
+    light_level = FRONTLIGHT_MIN_LEVEL;
+    on_menu_action(app.menu_brightness, &app);
+    assert(!brightness_sensitive[0] && brightness_sensitive[1]);
+    int old_steps = light_steps;
+    on_brightness_action(app.brightness_minus, &app);
+    assert(light_steps == old_steps);
+    press = pointer_event(GDK_BUTTON_PRESS, 500, 0, 20);
+    release = pointer_event(GDK_BUTTON_RELEASE, 600, 1000, 20);
+    assert(on_brightness_press(app.brightness_track, &press, &app));
+    assert(on_brightness_release(app.brightness_track, &release, &app));
+    assert(app.brightness_level == FRONTLIGHT_MAX_LEVEL && !brightness_sensitive[1]);
+
+    light_write_result = FRONTLIGHT_DIFFERENT;
+    on_brightness_action(app.brightness_minus, &app);
+    assert(app.brightness_level == FRONTLIGHT_MAX_LEVEL && strstr(brightness_markup, "未达目标"));
+    light_available = false;
+    on_brightness_action(app.brightness_back, &app);
+    on_menu_action(app.menu_brightness, &app);
+    assert(app.brightness_open && !app.brightness_known && strstr(brightness_markup, "不可用"));
+    assert(!brightness_sensitive[0] && !brightness_sensitive[1] && !brightness_sensitive[2]);
+    int old_sets = light_sets;
+    assert(on_brightness_press(app.brightness_track, &press, &app));
+    assert(on_brightness_release(app.brightness_track, &release, &app));
+    assert(light_sets == old_sets);
+    int old_quits = quits;
+    on_brightness_action(app.brightness_exit, &app);
+    assert(!app.menu_open && quits == old_quits + 1);
+    quits = old_quits;
+    frontlight_free(app.frontlight);
+    light_available = true;
+    assert(brightness_position(-10, 432) == FRONTLIGHT_MIN_LEVEL);
+    assert(brightness_position(500, 432) == FRONTLIGHT_MAX_LEVEL);
+    assert(brightness_position(10, 0) == -1);
 }
 
 static void test_document_failure(void)
@@ -1003,6 +1185,7 @@ int main(int argc, char **argv)
     test_whisper_touch_title();
     test_native_menu();
     test_hotspot();
+    test_brightness_panel();
     test_document_failure();
     test_document_ready_before_finish();
     test_revocation(argv[2], argv[3], argv[4], argv[5]);

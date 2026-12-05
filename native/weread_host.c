@@ -21,6 +21,7 @@
 #include <time.h>
 #include <unistd.h>
 #include "fsr_input.h"
+#include "frontlight.h"
 #include "resource_diagnostics.h"
 
 #define SITE_URL "https://ink.weread.qq.com/"
@@ -111,8 +112,19 @@ enum {
     F(Widget *, gtk_vbox_new, (Bool, int)) \
     F(Widget *, gtk_label_new, (const char *)) \
     F(void, gtk_label_set_line_wrap, (Widget *, Bool)) \
+    F(void, gtk_label_set_markup, (Widget *, const char *)) \
     F(void, gtk_box_pack_start, (Widget *, Widget *, Bool, Bool, UInt)) \
     F(Widget *, gtk_button_new_with_label, (const char *)) \
+    F(Widget *, gtk_notebook_new, (void)) \
+    F(void, gtk_notebook_set_show_tabs, (Widget *, Bool)) \
+    F(void, gtk_notebook_set_show_border, (Widget *, Bool)) \
+    F(int, gtk_notebook_append_page, (Widget *, Widget *, Widget *)) \
+    F(void, gtk_notebook_set_current_page, (Widget *, int)) \
+    F(Widget *, gtk_hscale_new_with_range, (double, double, double)) \
+    F(void, gtk_scale_set_draw_value, (Widget *, Bool)) \
+    F(void, gtk_range_set_value, (Widget *, double)) \
+    F(void, gtk_widget_set_can_focus, (Widget *, Bool)) \
+    F(void, gtk_widget_get_allocation, (Widget *, Allocation *)) \
     F(void, gtk_button_set_relief, (Widget *, int)) \
     F(Widget *, gtk_layout_new, (void *, void *)) \
     F(void, gtk_layout_put, (Widget *, Widget *, int, int)) \
@@ -637,6 +649,15 @@ typedef struct {
     Widget *error_retry;
     Widget *error_compat;
     Widget *menu;
+    Widget *menu_pages;
+    Widget *menu_brightness;
+    Widget *brightness_back;
+    Widget *brightness_minus;
+    Widget *brightness_plus;
+    Widget *brightness_exit;
+    Widget *brightness_label;
+    Widget *brightness_track;
+    Widget *brightness_scale;
     Widget *menu_handle;
     Widget *handle_box;
     Widget *hotspot;
@@ -645,6 +666,7 @@ typedef struct {
     Widget *reader_area;
     Widget *actions[3];
     FsrInput *fsr;
+    Frontlight *frontlight;
     char *adapter_source;
     char *adapter_source_original;
     char *diagnostics_marker;
@@ -661,6 +683,10 @@ typedef struct {
     bool compat_requested;
     int64_t load_deadline;
     bool menu_open;
+    bool brightness_open;
+    bool brightness_known;
+    bool brightness_dragging;
+    int brightness_level;
     bool original_layout;
     bool hotspot_wanted;
     bool hotspot_visible;
@@ -1207,6 +1233,8 @@ static void show_menu(App *app)
 {
     if (app->menu_open || app->error_visible) return;
     app->menu_open = true;
+    app->brightness_open = false;
+    app->brightness_dragging = false;
     report_input_gate(app, INPUT_GATE_MENU);
     set_whisper_touch(app, false);
     suspend_fsr(app);
@@ -1214,6 +1242,7 @@ static void show_menu(App *app)
     api.gtk_event_box_set_above_child(app->reader_area, 1);
     set_actions(app);
     api.gtk_widget_show_all(app->menu);
+    if (app->menu_pages) api.gtk_notebook_set_current_page(app->menu_pages, 0);
     raise_widget_window(app->menu);
     log_event(app, "menu opened");
 }
@@ -1222,7 +1251,10 @@ static void hide_menu(App *app)
 {
     if (!app->menu_open) return;
     app->menu_open = false;
+    app->brightness_open = false;
+    app->brightness_dragging = false;
     api.gtk_widget_hide(app->menu);
+    if (app->menu_pages) api.gtk_notebook_set_current_page(app->menu_pages, 0);
     api.gtk_event_box_set_above_child(app->reader_area, 0);
     if (!app->error_visible && app->focused) api.gtk_widget_grab_focus(app->view);
     apply_native_entry(app);
@@ -1528,10 +1560,194 @@ static Bool on_reader_area_release(Widget *widget, Event *event, void *data)
     return 1;
 }
 
+static bool valid_brightness_level(int level)
+{
+    return level >= FRONTLIGHT_MIN_LEVEL && level <= FRONTLIGHT_MAX_LEVEL;
+}
+
+static void draw_brightness_level(App *app, int level, const char *label)
+{
+    char markup[128];
+    if (valid_brightness_level(level)) {
+        snprintf(markup, sizeof(markup), "%s <span size='large' weight='bold'>%d/%d</span>",
+                 label, level, FRONTLIGHT_MAX_LEVEL);
+        api.gtk_range_set_value(app->brightness_scale, level);
+    } else {
+        snprintf(markup, sizeof(markup), "<b>亮度不可用</b>");
+    }
+    api.gtk_label_set_markup(app->brightness_label, markup);
+}
+
+static void update_brightness(App *app, int level, bool failed)
+{
+    app->brightness_known = valid_brightness_level(level);
+    if (app->brightness_known) app->brightness_level = level;
+    draw_brightness_level(app, level, failed ? "未达目标" : "亮度");
+    api.gtk_widget_set_sensitive(app->brightness_minus,
+        app->brightness_known && level > FRONTLIGHT_MIN_LEVEL);
+    api.gtk_widget_set_sensitive(app->brightness_plus,
+        app->brightness_known && level < FRONTLIGHT_MAX_LEVEL);
+    api.gtk_widget_set_sensitive(app->brightness_scale, app->brightness_known);
+    if (app->brightness_known) {
+        char message[48];
+        snprintf(message, sizeof(message), "brightness level=%d", level);
+        log_event(app, message);
+    } else {
+        log_event(app, "brightness unavailable");
+    }
+}
+
+static void read_brightness(App *app, bool failed)
+{
+    int level = -1;
+    if (!app->frontlight ||
+        frontlight_read(app->frontlight, &level) != FRONTLIGHT_OK)
+        level = -1;
+    update_brightness(app, level, failed);
+}
+
+static void show_brightness(App *app)
+{
+    if (!app->menu_open || app->brightness_open) return;
+    app->brightness_open = true;
+    app->brightness_dragging = false;
+    if (!app->frontlight) app->frontlight = frontlight_new();
+    read_brightness(app, false);
+    api.gtk_notebook_set_current_page(app->menu_pages, 1);
+    log_event(app, "brightness opened");
+}
+
+static void brightness_result(App *app, FrontlightResult result, int actual)
+{
+    if ((result == FRONTLIGHT_OK || result == FRONTLIGHT_DIFFERENT) &&
+        valid_brightness_level(actual)) {
+        update_brightness(app, actual, result != FRONTLIGHT_OK);
+    } else {
+        read_brightness(app, true);
+    }
+}
+
+static void on_brightness_action(Widget *button, void *data)
+{
+    App *app = data;
+    if (!app->menu_open || !app->brightness_open) return;
+    if (button == app->brightness_back) {
+        app->brightness_open = false;
+        app->brightness_dragging = false;
+        set_actions(app);
+        api.gtk_notebook_set_current_page(app->menu_pages, 0);
+        log_event(app, "brightness back");
+        return;
+    }
+    if (button == app->brightness_exit) {
+        hide_menu(app);
+        if (app->running) {
+            log_event(app, "menu exit clicked");
+            api.gtk_main_quit();
+        }
+        return;
+    }
+
+    int direction = button == app->brightness_minus ? -1 :
+                    button == app->brightness_plus ? 1 : 0;
+    if (!direction || !app->brightness_known || app->brightness_dragging ||
+        (direction < 0 && app->brightness_level == FRONTLIGHT_MIN_LEVEL) ||
+        (direction > 0 && app->brightness_level == FRONTLIGHT_MAX_LEVEL)) return;
+    int actual = -1;
+    FrontlightResult result = frontlight_step(app->frontlight, direction, &actual);
+    char message[80];
+    snprintf(message, sizeof(message), "brightness step=%s result=%s",
+             direction < 0 ? "decrease" : "increase",
+             result == FRONTLIGHT_OK ? "accepted" : "unavailable");
+    log_event(app, message);
+    brightness_result(app, result, actual);
+}
+
+static int brightness_position(double x, int width)
+{
+    int range = FRONTLIGHT_MAX_LEVEL - FRONTLIGHT_MIN_LEVEL;
+    if (width < 2 || x != x) return -1;
+    if (x <= 0) return FRONTLIGHT_MIN_LEVEL;
+    if (x >= width - 1) return FRONTLIGHT_MAX_LEVEL;
+    return FRONTLIGHT_MIN_LEVEL + (int)(x * range / (width - 1) + 0.5);
+}
+
+static int brightness_track_position(App *app, double x)
+{
+    Allocation allocation = {0};
+    api.gtk_widget_get_allocation(app->brightness_track, &allocation);
+    return brightness_position(x, allocation.width);
+}
+
+static Bool on_brightness_press(Widget *widget, ButtonEvent *event, void *data)
+{
+    (void)widget;
+    App *app = data;
+    if (app->menu_open && app->brightness_open && app->brightness_known &&
+        event->pointer.type == GDK_BUTTON_PRESS && event->button == 1) {
+        int target = brightness_track_position(app, event->pointer.x);
+        if (valid_brightness_level(target)) {
+            app->brightness_dragging = true;
+            draw_brightness_level(app, target, "预览");
+        }
+    }
+    return 1;
+}
+
+static Bool on_brightness_motion(Widget *widget, PointerEvent *event, void *data)
+{
+    (void)widget;
+    App *app = data;
+    if (app->menu_open && app->brightness_open && app->brightness_dragging) {
+        int target = brightness_track_position(app, event->x);
+        if (valid_brightness_level(target)) draw_brightness_level(app, target, "预览");
+    }
+    return 1;
+}
+
+static Bool on_brightness_release(Widget *widget, ButtonEvent *event, void *data)
+{
+    (void)widget;
+    App *app = data;
+    if (!app->menu_open || !app->brightness_open || !app->brightness_dragging ||
+        event->button != 1) return 1;
+    app->brightness_dragging = false;
+    int target = brightness_track_position(app, event->pointer.x);
+    if (!valid_brightness_level(target)) {
+        draw_brightness_level(app, app->brightness_level, "亮度");
+        return 1;
+    }
+    int actual = -1;
+    FrontlightResult result = frontlight_set(app->frontlight, target, &actual);
+    char message[80];
+    snprintf(message, sizeof(message), "brightness target=%d result=%s", target,
+             result == FRONTLIGHT_OK ? "accepted" : "unavailable");
+    log_event(app, message);
+    brightness_result(app, result, actual);
+    return 1;
+}
+
+static Bool on_brightness_grab_broken(Widget *widget, Event *event, void *data)
+{
+    (void)widget;
+    (void)event;
+    App *app = data;
+    if (app->brightness_dragging) {
+        app->brightness_dragging = false;
+        if (app->brightness_open)
+            draw_brightness_level(app, app->brightness_level, "亮度");
+    }
+    return 0;
+}
+
 static void on_menu_action(Widget *button, void *data)
 {
     App *app = data;
-    if (!app->menu_open) return;
+    if (!app->menu_open || app->brightness_open) return;
+    if (button == app->menu_brightness) {
+        show_brightness(app);
+        return;
+    }
     hide_menu(app);
     if (button == app->menu_close) {
         log_event(app, "menu collapse clicked");
@@ -1956,6 +2172,13 @@ static void size_reader_layout(App *app, int width, int height)
     api.gtk_widget_set_size_request(app->reader_area, width, height);
     api.gtk_widget_set_size_request(app->hotspot, width, height / 5);
     api.gtk_widget_set_size_request(app->menu, width, MENU_HEIGHT);
+    if (app->brightness_back) {
+        int side_width = width * 15 / 100;
+        api.gtk_widget_set_size_request(app->brightness_back, side_width, MENU_HEIGHT);
+        api.gtk_widget_set_size_request(app->brightness_minus, side_width, MENU_HEIGHT);
+        api.gtk_widget_set_size_request(app->brightness_plus, side_width, MENU_HEIGHT);
+        api.gtk_widget_set_size_request(app->brightness_exit, side_width, MENU_HEIGHT);
+    }
     api.gtk_widget_set_size_request(app->handle_box, handle_width, HANDLE_HEIGHT);
     api.gtk_layout_move(app->layout, app->handle_box, width - handle_width, 0);
 }
@@ -2011,21 +2234,70 @@ static bool build_window(App *app)
     CONNECT(app->hotspot, "motion-notify-event", on_hotspot_motion, app);
     CONNECT(app->hotspot, "grab-broken-event", on_hotspot_grab_broken, app);
 
+    app->menu_pages = api.gtk_notebook_new();
+    Widget *brightness_row = api.gtk_hbox_new(0, 0);
+    Widget *brightness_center = api.gtk_vbox_new(0, 0);
+    app->brightness_track = api.gtk_event_box_new();
+    app->brightness_label = api.gtk_label_new("亮度不可用");
+    app->brightness_scale = api.gtk_hscale_new_with_range(FRONTLIGHT_MIN_LEVEL,
+                                                          FRONTLIGHT_MAX_LEVEL, 1.0);
+    if (!app->menu_pages || !brightness_row || !brightness_center ||
+        !app->brightness_track || !app->brightness_label || !app->brightness_scale)
+        return false;
+    api.gtk_notebook_set_show_tabs(app->menu_pages, 0);
+    api.gtk_notebook_set_show_border(app->menu_pages, 0);
+    api.gtk_notebook_append_page(app->menu_pages, menu_row, NULL);
+    api.gtk_notebook_append_page(app->menu_pages, brightness_row, NULL);
     api.gtk_event_box_set_visible_window(app->menu, 1);
-    api.gtk_container_add(app->menu, menu_row);
+    api.gtk_container_add(app->menu, app->menu_pages);
     api.gtk_layout_put(app->layout, app->menu, 0, 0);
-    const char *const labels[] = {"收起", "书架", "目录", "更多", "退出阅读"};
+
+    const char *const labels[] = {"收起", "书架", "目录", "更多", "亮度", "退出阅读"};
     for (size_t i = 0; i < sizeof(labels) / sizeof(labels[0]); ++i) {
         Widget *button = api.gtk_button_new_with_label(labels[i]);
         if (!button) return false;
         api.gtk_widget_set_size_request(button, -1, MENU_HEIGHT);
         api.gtk_box_pack_start(menu_row, button, 1, 1, 0);
         if (i == 0) app->menu_close = button;
-        else if (i == 4) app->menu_exit = button;
+        else if (i == 4) app->menu_brightness = button;
+        else if (i == 5) app->menu_exit = button;
         else app->actions[i - 1] = button;
         CONNECT(button, "button-press-event", on_menu_press, app);
         CONNECT(button, "clicked", on_menu_action, app);
     }
+
+    app->brightness_back = api.gtk_button_new_with_label("返回");
+    app->brightness_minus = api.gtk_button_new_with_label("减");
+    app->brightness_plus = api.gtk_button_new_with_label("加");
+    app->brightness_exit = api.gtk_button_new_with_label("退出阅读");
+    if (!app->brightness_back || !app->brightness_minus ||
+        !app->brightness_plus || !app->brightness_exit) return false;
+    api.gtk_scale_set_draw_value(app->brightness_scale, 0);
+    api.gtk_widget_set_can_focus(app->brightness_scale, 0);
+    api.gtk_box_pack_start(brightness_center, app->brightness_label, 0, 0, 0);
+    api.gtk_box_pack_start(brightness_center, app->brightness_scale, 1, 1, 0);
+    api.gtk_event_box_set_visible_window(app->brightness_track, 0);
+    api.gtk_event_box_set_above_child(app->brightness_track, 1);
+    api.gtk_widget_add_events(app->brightness_track, GDK_BUTTON_PRESS_MASK |
+                              GDK_BUTTON_RELEASE_MASK | GDK_POINTER_MOTION_MASK);
+    api.gtk_container_add(app->brightness_track, brightness_center);
+    api.gtk_widget_set_size_request(app->brightness_track, -1, MENU_HEIGHT);
+    api.gtk_box_pack_start(brightness_row, app->brightness_back, 0, 1, 0);
+    api.gtk_box_pack_start(brightness_row, app->brightness_minus, 0, 1, 0);
+    api.gtk_box_pack_start(brightness_row, app->brightness_track, 1, 1, 0);
+    api.gtk_box_pack_start(brightness_row, app->brightness_plus, 0, 1, 0);
+    api.gtk_box_pack_start(brightness_row, app->brightness_exit, 0, 1, 0);
+    Widget *const brightness_buttons[] = {
+        app->brightness_back, app->brightness_minus, app->brightness_plus, app->brightness_exit
+    };
+    for (size_t i = 0; i < sizeof(brightness_buttons) / sizeof(brightness_buttons[0]); ++i) {
+        CONNECT(brightness_buttons[i], "button-press-event", on_menu_press, app);
+        CONNECT(brightness_buttons[i], "clicked", on_brightness_action, app);
+    }
+    CONNECT(app->brightness_track, "button-press-event", on_brightness_press, app);
+    CONNECT(app->brightness_track, "motion-notify-event", on_brightness_motion, app);
+    CONNECT(app->brightness_track, "button-release-event", on_brightness_release, app);
+    CONNECT(app->brightness_track, "grab-broken-event", on_brightness_grab_broken, app);
 
     api.gtk_event_box_set_visible_window(app->handle_box, 1);
     api.gtk_container_add(app->handle_box, app->menu_handle);
@@ -2191,6 +2463,8 @@ int main(int argc, char **argv)
     set_whisper_touch(&app, false);
     fsr_input_free(app.fsr);
     app.fsr = NULL;
+    frontlight_free(app.frontlight);
+    app.frontlight = NULL;
     api.gtk_widget_destroy(app.window);
     api.soup_session_abort(session);
     cleanup_stock_revocation();
