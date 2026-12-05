@@ -1,4 +1,4 @@
-#include "frontlight.h"
+#include "frontlight_internal.h"
 
 #include <dlfcn.h>
 #include <stdlib.h>
@@ -91,9 +91,20 @@ FrontlightResult frontlight_read(Frontlight *light, int *level)
     return FRONTLIGHT_OK;
 }
 
-static FrontlightResult apply_level(Frontlight *light, int current, int target, int *level)
+FrontlightResult frontlight_apply_plan(Frontlight *light, int offset, int lower,
+                                       int upper, int *level,
+                                       FrontlightProceed proceed, void *context)
 {
-    int status, observed;
+    int current, target, status, observed;
+
+    if (!level || !valid_level(lower) || !valid_level(upper) || lower > upper ||
+        offset < -FRONTLIGHT_MAX_LEVEL || offset > FRONTLIGHT_MAX_LEVEL ||
+        (proceed && !proceed(context)) || frontlight_read(light, &current) != FRONTLIGHT_OK)
+        return FRONTLIGHT_UNAVAILABLE;
+
+    target = current + offset;
+    if (target < lower) target = lower;
+    if (target > upper) target = upper;
 
     if (target == current) {
         *level = current;
@@ -102,7 +113,11 @@ static FrontlightResult apply_level(Frontlight *light, int current, int target, 
 
     /* Powerd maps this logical setting to the appropriate device response.
      * Its automatic-brightness mode and preferences are left to the system. */
+    if (proceed && !proceed(context))
+        return FRONTLIGHT_UNAVAILABLE;
     status = light->set_int(light->handle, POWERD_SERVICE, INTENSITY_PROPERTY, target);
+    if (proceed && !proceed(context))
+        return FRONTLIGHT_UNAVAILABLE;
     if (frontlight_read(light, &observed) != FRONTLIGHT_OK)
         return FRONTLIGHT_UNAVAILABLE;
 
@@ -114,22 +129,13 @@ static FrontlightResult apply_level(Frontlight *light, int current, int target, 
 
 FrontlightResult frontlight_set(Frontlight *light, int target, int *level)
 {
-    int current;
-
-    if (!valid_level(target) || !level || frontlight_read(light, &current) != FRONTLIGHT_OK)
-        return FRONTLIGHT_UNAVAILABLE;
-    return apply_level(light, current, target, level);
+    return frontlight_apply_plan(light, 0, target, target, level, NULL, NULL);
 }
 
 FrontlightResult frontlight_step(Frontlight *light, int delta, int *level)
 {
-    int current, target;
-
-    if ((delta != -1 && delta != 1) || !level ||
-        frontlight_read(light, &current) != FRONTLIGHT_OK)
+    if (delta != -1 && delta != 1)
         return FRONTLIGHT_UNAVAILABLE;
-    target = current + delta;
-    if (!valid_level(target))
-        target = current;
-    return apply_level(light, current, target, level);
+    return frontlight_apply_plan(light, delta, FRONTLIGHT_MIN_LEVEL,
+                                 FRONTLIGHT_MAX_LEVEL, level, NULL, NULL);
 }
