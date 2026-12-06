@@ -6,6 +6,7 @@ libsoup and the system CA tools. The fixture is served on 127.0.0.1:443 and a
 temporary test CA is added only to that container and removed on completion.
 The frontlight cases build a temporary fake liblipc.so.1 and run one additional
 unavailable-interface case without the fake library.
+The same battery parser is compiled against a temporary capacity file.
 
     docker exec -e WEREAD_GTK_GUI_TEST=1 <container> \
         python3 /src/tests/test_gtk_gui.py
@@ -111,6 +112,12 @@ def serve_fixture(cert, key, events, fixture_state, stack):
         def do_GET(self):
             parsed = urlsplit(self.path)
             if parsed.path == "/":
+                if fixture_state.get("fail_main"):
+                    fixture_state["main_failures"] += 1
+                    self.close_connection = True
+                    self.connection.shutdown(socket.SHUT_RDWR)
+                    return
+                fixture_state["main_successes"] += 1
                 content = fixture.replace(b"/*__MIXED__*/ false", b"true") if fixture_state["mixed"] else fixture
                 content_type = "text/html; charset=utf-8"
             elif parsed.path == "/event":
@@ -219,11 +226,14 @@ class GtkGuiTest(unittest.TestCase):
         with ExitStack() as stack:
             directory = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="weread-gtk-")))
             host = directory / "weread-host"
+            battery_file = directory / "battery-capacity"
             command(
                 "cc", "-D_FILE_OFFSET_BITS=64", "-std=gnu99", "-Wall", "-Wextra", "-Werror",
+                f'-DBATTERY_CAPACITY_PATH="{battery_file}"',
                 "-O2", str(ROOT / "native/weread_host.c"), str(ROOT / "native/fsr_input.c"),
                 str(ROOT / "native/frontlight.c"),
                 str(ROOT / "native/frontlight_async.c"),
+                str(ROOT / "native/battery.c"),
                 "-o", str(host), "-ldl", "-pthread",
             )
             light_library = directory / "liblipc.so.1"
@@ -249,6 +259,13 @@ class GtkGuiTest(unittest.TestCase):
                                   fake_lipc=fake_lipc), ExitStack() as case_stack:
                     events.clear()
                     fixture_state["mixed"] = mixed
+                    fixture_state["fail_main"] = not fake_lipc
+                    fixture_state["main_failures"] = 0
+                    fixture_state["main_successes"] = 0
+                    if fake_lipc:
+                        battery_file.write_text("67\n" if not mixed else "85\n")
+                    else:
+                        battery_file.unlink(missing_ok=True)
                     case_dir = directory / f"{width}x{height}"
                     case_dir.mkdir()
                     case_env = env.copy()
@@ -258,10 +275,10 @@ class GtkGuiTest(unittest.TestCase):
                     self.assertEqual(probe.returncode, 0, probe.stderr.decode())
                     self.exercise_window(host, case_env, case_dir, events, case_stack,
                                          width, height, mixed, light_library if fake_lipc else None,
-                                         quick_result)
+                                         quick_result, battery_file, fixture_state)
 
     def exercise_window(self, host, env, directory, events, stack, width, height, mixed,
-                        light_library, quick_result):
+                        light_library, quick_result, battery_file, fixture_state):
         light_state = directory / "light-level"
         light_operations = directory / "light-operations"
         fail_read = directory / "light-fail-read"
@@ -355,7 +372,22 @@ class GtkGuiTest(unittest.TestCase):
         def records(prefix):
             return [event[len(prefix):] for event in names() if event.startswith(prefix)]
 
+        if fixture_state["fail_main"]:
+            wait_for(lambda: "load main-document-error" in logs() and bool(window_id()),
+                     "Failed HTTPS request did not display the native error panel")
+            self.assertGreater(fixture_state["main_failures"], 0)
+            self.assertEqual(fixture_state["main_successes"], 0)
+            # The error screen gives focus to Retry. Activate that actual GTK
+            # button only after enabling the fixture server's next response.
+            xdotool("windowfocus", "--sync", window_id())
+            fixture_state["fail_main"] = False
+            xdotool("key", "space")
+            wait_for(lambda: "load user-retry" in logs() and
+                     "load retry-session-aborted" in logs(),
+                     "Native Retry did not abort the failed session and start a new load")
+
         wait_for(lambda: ready.exists() and "ready" in names(), "Login fixture did not load")
+        self.assertGreater(fixture_state["main_successes"], 0)
         wait_for(lambda: bool(window_id()), "Native window did not appear")
         window = window_id()
         xdotool("windowfocus", "--sync", window)
@@ -428,9 +460,12 @@ class GtkGuiTest(unittest.TestCase):
 
         def back_light(timeout=12):
             previous = logs().count("brightness back")
+            previous_battery = len(battery_statuses())
             light_button("back")
             wait_for(lambda: logs().count("brightness back") == previous + 1,
                      "Could not return from the brightness submenu", timeout=timeout)
+            wait_battery(previous_battery)
+            wait_badge(closed_badge)
 
         def operations():
             if not light_operations.exists():
@@ -507,8 +542,46 @@ class GtkGuiTest(unittest.TestCase):
         def wait_reader():
             wait_for(lambda: title_flags(wt_on), "Stock PagePress route did not enable")
 
+        def expected_battery():
+            try:
+                value = int(battery_file.read_text(encoding="ascii").strip())
+                return value if 0 <= value <= 100 else None
+            except (OSError, ValueError):
+                return None
+
+        def battery_statuses():
+            return [line for line in logs().splitlines()
+                    if "battery percent=" in line or "battery unavailable" in line]
+
+        def wait_battery(previous):
+            battery = expected_battery()
+            battery_log = "battery unavailable" if battery is None else f"battery percent={battery}"
+            wait_for(lambda: len(battery_statuses()) > previous and
+                     battery_statuses()[-1].endswith(battery_log),
+                     f"Menu did not report battery state {battery}")
+
+        def badge_pixels():
+            return screen_region(env["DISPLAY"], offset_x + width - 132, offset_y + 64,
+                                 132, 32)
+
+        def badge_text(pixels):
+            return bytes(max(color >> 16 & 255, color >> 8 & 255, color & 255) < 80
+                         for color in pixels)
+
+        def wait_badge(closed_pixels):
+            def painted():
+                current = badge_pixels()
+                return current != closed_pixels and sum(badge_text(current)) > 8
+            wait_for(painted, "Battery badge or its text was not visibly painted", timeout=3)
+            return badge_text(badge_pixels())
+
+        def wait_badge_hidden(closed_pixels):
+            wait_for(lambda: badge_pixels() == closed_pixels,
+                     "Battery badge remained visible after closing menu", timeout=3)
+
         def open_menu(compact=False, x=None, y=None):
             previous = logs().count("menu opened")
+            previous_battery = len(battery_statuses())
             if x is None:
                 x = width - 66 if compact else width // 2
             if y is None:
@@ -516,6 +589,7 @@ class GtkGuiTest(unittest.TestCase):
             click(x, y)
             wait_for(lambda: logs().count("menu opened") == previous + 1,
                      f"Native menu was unreachable at {x},{y}")
+            wait_battery(previous_battery)
             self.assertTrue(title_flags(wt_off),
                             "Expanded menu did not disable the stock PagePress route")
 
@@ -567,7 +641,12 @@ class GtkGuiTest(unittest.TestCase):
         self.assertTrue(all(item == expected_viewport for item in records("resize:")))
 
         # The compact native overlay remains reachable in the login/unknown state.
+        closed_badge = badge_pixels()
+        untouched_corner = ui_pixel(width // 4, 80)
         open_menu(compact=True)
+        initial_badge = wait_badge(closed_badge)
+        self.assertEqual(ui_pixel(width // 4, 80), untouched_corner,
+                         "Battery badge covered more than its small corner")
         if light_library is None:
             # The stock interface is absent on this desktop Linux test environment.
             open_light(None)
@@ -584,6 +663,27 @@ class GtkGuiTest(unittest.TestCase):
             print(f"GTK viewport {width}x{height}; unavailable frontlight safely exited")
             return
         outside_close(width // 2, height // 2)
+        wait_badge_hidden(closed_badge)
+
+        initial_battery = expected_battery()
+        if not mixed:
+            badge_variants = [initial_badge]
+            for value in ("0\n", "100\n", "101\n", None):
+                if value is None:
+                    battery_file.unlink()
+                else:
+                    battery_file.write_text(value)
+                open_menu(compact=True)
+                badge_variants.append(wait_badge(closed_badge))
+                outside_close(width // 2, height // 2)
+                wait_badge_hidden(closed_badge)
+            # Visible values have distinct glyphs, and both invalid and missing
+            # capacity use the same visible unknown-state label.
+            self.assertEqual(len(set(badge_variants[:3])), 3)
+            self.assertNotIn(badge_variants[3], badge_variants[:3])
+            self.assertEqual(badge_variants[3], badge_variants[4])
+            battery_file.write_text(f"{initial_battery}\n")
+
         click(width // 2, height // 2)
         wait_for(lambda: "state-shelf" in names(), "Login-to-shelf transition did not work")
         click(width // 2, height // 2)
@@ -625,7 +725,10 @@ class GtkGuiTest(unittest.TestCase):
         # Real GTK controls invoke only the fake powerd property, once per action.
         before_page = records("page-")
         before_turns = names().count("page-turn")
+        closed_badge = badge_pixels()
+        battery_file.unlink()
         open_menu()
+        wait_badge(closed_badge)
         hold_read.touch()
         open_light_panel(timeout=2)
         wait_for(lambda: "get-blocked 0" in operations(), "Slow frontlight read did not start",
@@ -764,6 +867,7 @@ class GtkGuiTest(unittest.TestCase):
         no_light_write(lambda: light_button("plus"))
         no_light_write(lambda: slider_tap(1, 2))
         fail_read.unlink()
+        battery_file.write_text(f"{initial_battery}\n")
         back_light()
         open_light(18)
         assert_layout_and_pixels(overlay_height=216)
@@ -772,6 +876,19 @@ class GtkGuiTest(unittest.TestCase):
         self.assertEqual(records("page-"), before_page, "Brightness menu leaked taps to reading page")
         self.assertEqual(names().count("page-turn"), before_turns)
         self.assertNotIn("unexpected-property", light_operations.read_text())
+        assert_layout_and_pixels()
+        wait_badge_hidden(closed_badge)
+
+        # A tap directly on the battery chip dismisses the menu and never reaches
+        # the site's own reading event handlers or changes the reading viewport.
+        battery_file.write_text(f"{initial_battery}\n")
+        open_menu()
+        wait_badge(closed_badge)
+        outside_close(width - 66, 80)
+        wait_reader()
+        wait_badge_hidden(closed_badge)
+        self.assertEqual(records("page-"), before_page)
+        self.assertEqual(names().count("page-turn"), before_turns)
         assert_layout_and_pixels()
 
         # The exact lower boundary of the invisible 20% area is an ordinary page tap.

@@ -24,6 +24,7 @@
 #include <unistd.h>
 #include "fsr_input.h"
 #include "frontlight_async.h"
+#include "battery.h"
 #include "resource_diagnostics.h"
 
 #define SITE_URL "https://ink.weread.qq.com/"
@@ -33,6 +34,8 @@
 #define APP_TITLE_WT_OFF APP_TITLE "_WT:false_WTPB:false_WTNB:false"
 #define APP_TITLE_WT_ON APP_TITLE "_WT:true_WTPB:true_WTNB:true"
 #define MENU_HEIGHT 64
+#define BATTERY_BADGE_WIDTH 132
+#define BATTERY_BADGE_HEIGHT 32
 #define BRIGHTNESS_HEADER_HEIGHT 64
 #define BRIGHTNESS_TRACK_HEIGHT 80
 #define BRIGHTNESS_STEP_HEIGHT 72
@@ -664,6 +667,8 @@ typedef struct {
     Widget *error_retry;
     Widget *error_compat;
     Widget *menu;
+    Widget *battery_badge;
+    Widget *battery_label;
     Widget *brightness_panel;
     Widget *menu_brightness;
     Widget *brightness_back;
@@ -1359,6 +1364,38 @@ static void reset_brightness(App *app)
     app->brightness_known = false;
 }
 
+static void refresh_battery_badge(App *app)
+{
+    if (!app->battery_label) return;
+    int percent = -1;
+    char markup[96];
+    if (battery_read_percent(&percent) && percent >= 0 && percent <= 100) {
+        snprintf(markup, sizeof(markup),
+                 "<span size='large' weight='bold'>电量 %d%%</span>", percent);
+        char message[48];
+        snprintf(message, sizeof(message), "battery percent=%d", percent);
+        log_event(app, message);
+    } else {
+        snprintf(markup, sizeof(markup), "<b>电量未知</b>");
+        log_event(app, "battery unavailable");
+    }
+    api.gtk_label_set_markup(app->battery_label, markup);
+}
+
+/* The battery badge occupies only the small corner below the button row.
+ * It belongs to the menu, so the reader allocation and button widths stay
+ * identical and the badge disappears with the menu. */
+static void show_main_menu_widgets(App *app)
+{
+    if (app->battery_badge) {
+        refresh_battery_badge(app);
+        api.gtk_widget_show_all(app->battery_badge);
+        raise_widget_window(app->battery_badge);
+    }
+    api.gtk_widget_show_all(app->menu);
+    raise_widget_window(app->menu);
+}
+
 static void show_menu(App *app)
 {
     if (app->menu_open || app->error_visible) return;
@@ -1371,8 +1408,7 @@ static void show_menu(App *app)
     api.gtk_event_box_set_above_child(app->reader_area, 1);
     set_actions(app);
     if (app->brightness_panel) api.gtk_widget_hide(app->brightness_panel);
-    api.gtk_widget_show_all(app->menu);
-    raise_widget_window(app->menu);
+    show_main_menu_widgets(app);
     log_event(app, "menu opened");
 }
 
@@ -1382,6 +1418,7 @@ static void hide_menu(App *app)
     app->menu_open = false;
     reset_brightness(app);
     api.gtk_widget_hide(app->menu);
+    if (app->battery_badge) api.gtk_widget_hide(app->battery_badge);
     if (app->brightness_panel) api.gtk_widget_hide(app->brightness_panel);
     api.gtk_event_box_set_above_child(app->reader_area, 0);
     if (!app->error_visible && app->focused) api.gtk_widget_grab_focus(app->view);
@@ -1660,6 +1697,14 @@ static void on_error_action(Widget *button, void *data)
     App *app = data;
     if (button == app->error_retry) {
         log_event(app, "load user-retry");
+        /* The failed WebView load has already been stopped. Cancel residual
+         * Soup requests and idle connections while the error panel still
+         * owns this attempt, keeping the session's CookieJar and TLS policy. */
+        Object *session = api.webkit_get_default_session();
+        if (session) {
+            api.soup_session_abort(session);
+            log_event(app, "load retry-session-aborted");
+        }
         start_site_load(app);
         return;
     }
@@ -1826,6 +1871,7 @@ static void show_brightness(App *app)
         frontlight_async_read(app->frontlight, app->brightness_latest_token);
     render_brightness(app);
     api.gtk_widget_hide(app->menu);
+    if (app->battery_badge) api.gtk_widget_hide(app->battery_badge);
     api.gtk_widget_show_all(app->brightness_panel);
     raise_widget_window(app->brightness_panel);
     log_event(app, "brightness opened");
@@ -1904,8 +1950,7 @@ static void on_brightness_action(Widget *button, void *data)
         reset_brightness(app);
         api.gtk_widget_hide(app->brightness_panel);
         set_actions(app);
-        api.gtk_widget_show_all(app->menu);
-        raise_widget_window(app->menu);
+        show_main_menu_widgets(app);
         log_event(app, "brightness back");
         return;
     }
@@ -2261,12 +2306,14 @@ static void on_load_finish(Widget *view, void *frame, void *data)
     (void)view;
     App *app = data;
     if (!main_frame(app, frame) || !app->request_started || app->error_visible) return;
+    /* WebKit may finish an interrupted provisional load after a Retry.
+     * Only an actual main-frame commit can make the new attempt ready. */
+    if (!app->committed) return;
     flush_resource_diagnostics(app, true);
     if (app->load_failed || !main_document_https(app)) {
         show_load_error(app, "load main-document-unavailable");
         return;
     }
-    app->committed = true;
     accept_ready_document(app, true);
 }
 
@@ -2419,6 +2466,11 @@ static void size_reader_layout(App *app, int width, int height)
     api.gtk_widget_set_size_request(app->reader_area, width, height);
     api.gtk_widget_set_size_request(app->hotspot, width, height / 5);
     api.gtk_widget_set_size_request(app->menu, width, MENU_HEIGHT);
+    if (app->battery_badge) {
+        int badge_width = width < BATTERY_BADGE_WIDTH ? width : BATTERY_BADGE_WIDTH;
+        api.gtk_widget_set_size_request(app->battery_badge, badge_width, BATTERY_BADGE_HEIGHT);
+        api.gtk_layout_move(app->layout, app->battery_badge, width - badge_width, MENU_HEIGHT);
+    }
     if (app->brightness_panel) {
         int side_width = width / 5;
         api.gtk_widget_set_size_request(app->brightness_panel, width, BRIGHTNESS_PANEL_HEIGHT);
@@ -2497,6 +2549,18 @@ static bool build_window(App *app)
         CONNECT(button, "button-press-event", on_menu_press, app);
         CONNECT(button, "clicked", on_menu_action, app);
     }
+
+    app->battery_badge = api.gtk_event_box_new();
+    app->battery_label = api.gtk_label_new("电量未知");
+    if (!app->battery_badge || !app->battery_label) return false;
+    api.gtk_event_box_set_visible_window(app->battery_badge, 1);
+    api.gtk_container_add(app->battery_badge, app->battery_label);
+    api.gtk_widget_add_events(app->battery_badge, GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK);
+    api.gtk_layout_put(app->layout, app->battery_badge, 0, MENU_HEIGHT);
+    /* The status chip has no page action. A touch there dismisses the menu
+     * just like a touch elsewhere outside the main button row. */
+    CONNECT(app->battery_badge, "button-press-event", on_reader_area_press, app);
+    CONNECT(app->battery_badge, "button-release-event", on_reader_area_release, app);
 
     app->brightness_panel = api.gtk_event_box_new();
     Widget *brightness_box = api.gtk_vbox_new(0, 0);
@@ -2627,6 +2691,19 @@ static bool parse_options(int argc, char **argv, Options *options)
            (!options->quick_settings_helper || options->quick_settings_helper[0] == '/');
 }
 
+/* The supervisor can still report the last stage when a firmware library
+ * terminates the host before its GTK window appears. Store fixed labels
+ * only, in the same private session directory as the ready marker. */
+static void record_startup_stage(const char *path, const char *stage)
+{
+    if (!path) return;
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_NONBLOCK, 0600);
+    if (fd >= 0) {
+        (void)write(fd, stage, strlen(stage));
+        close(fd);
+    }
+}
+
 int main(int argc, char **argv)
 {
     App app = {0};
@@ -2648,6 +2725,8 @@ int main(int argc, char **argv)
         sigaction(SIGUSR1, &action, NULL);
         sigaction(SIGUSR2, &action, NULL);
     }
+    char *stage_path = app.options.probe ? NULL : app_path(app.options.ready_file, ".stage");
+    record_startup_stage(stage_path, "libraries\n");
     if (!load_system_libraries()) return 1;
     if (!api.gtk_init_check(NULL, NULL)) {
         fprintf(stderr, "weread-host: GTK display unavailable\n");
@@ -2657,6 +2736,7 @@ int main(int argc, char **argv)
     if (!screen || api.gdk_screen_get_width(screen) <= 0 ||
         api.gdk_screen_get_height(screen) <= 0) return 1;
 
+    record_startup_stage(stage_path, "webkit\n");
     app.view = api.webkit_web_view_new();
     if (!app.view || !validate_webkit_signals()) return 1;
     configure_view(app.view);
@@ -2669,10 +2749,12 @@ int main(int argc, char **argv)
         api.gtk_widget_destroy(app.view);
         return 0;
     }
+    record_startup_stage(stage_path, "certman\n");
     if (!start_stock_revocation(session, app.options.cookie_file)) {
         fprintf(stderr, "weread-host: system certificate validation unavailable\n");
         return EXIT_TLS_UNAVAILABLE;
     }
+    record_startup_stage(stage_path, "cookies\n");
     if (!install_cookie_jar(session, app.options.cookie_file)) return 1;
     app.diagnostics_marker = app_path(app.options.app_dir, "/diagnostics.enable");
     app.diagnostics_log = app_path(app.options.app_dir, "/diagnostics.log");
@@ -2681,21 +2763,25 @@ int main(int argc, char **argv)
         if (!app.preference_request) return 1;
     }
     app.original_layout = true;
+    record_startup_stage(stage_path, "reader-adapter\n");
     app.adapter_source = read_adapter(app.options.app_dir);
     if (!app.adapter_source) {
         fprintf(stderr, "weread-host: reader adapter unavailable\n");
         return 1;
     }
+    record_startup_stage(stage_path, "window\n");
     if (!build_window(&app)) return 1;
     configure_resource_diagnostics(&app, session);
     log_event(&app, "menu native-hotspot top=20percent");
     log_event(&app, "input wm-whisper-touch=disabled");
+    record_startup_stage(stage_path, "pagepress\n");
     if (app.options.mapped_input) {
         app.fsr = fsr_input_new(on_fsr_turn, &app);
         if (app.fsr) fsr_input_set_logger(app.fsr, on_fsr_log);
         else log_event(&app, "input evdev initialization unavailable");
     }
 
+    record_startup_stage(stage_path, "map-window\n");
     app.running = true;
     api.g_timeout_add(150, poll_signals, &app);
     api.g_timeout_add(500, poll_reader, &app);
@@ -2704,7 +2790,9 @@ int main(int argc, char **argv)
     api.gtk_widget_show(app.content_box);
     api.gtk_widget_show(app.window);
     api.gtk_window_present(app.window);
+    record_startup_stage(stage_path, "site-load\n");
     start_site_load(&app);
+    free(stage_path);
     api.gtk_main();
 
     stop_resource_diagnostics(&app);

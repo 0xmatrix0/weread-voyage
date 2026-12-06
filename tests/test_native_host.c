@@ -103,7 +103,20 @@ void frontlight_async_cancel(FrontlightAsync *light)
     light->ready = false;
 }
 
+static bool battery_available = true;
+static int battery_percent = 67;
+static int battery_reads;
+int battery_read_percent(int *percent)
+{
+    ++battery_reads;
+    if (!battery_available) return 0;
+    *percent = battery_percent;
+    return 1;
+}
+
 static int main_frame_value, sub_frame_value;
+static int session_value, session_aborts, loads_when_aborted;
+static App *retry_test_app;
 static int decision_used, decision_ignored, evaluations, loads;
 static const char *request_uri, *view_uri, *frame_uri;
 static const char *changed_resource;
@@ -120,6 +133,9 @@ static bool action_result = true;
 static int test_widgets[24];
 static bool brightness_sensitive[2];
 static char brightness_markup[128];
+static char battery_markup[96];
+static bool battery_visible;
+static int battery_x, battery_y;
 static int brightness_draws;
 static int brightness_slider_width = 1080;
 static int forwarded_types[16], forwarded_count;
@@ -264,8 +280,10 @@ static void queue_draw(Widget *widget)
 }
 static void label_markup(Widget *widget, const char *markup)
 {
-    (void)widget;
-    snprintf(brightness_markup, sizeof(brightness_markup), "%s", markup);
+    if (widget == &test_widgets[23])
+        snprintf(battery_markup, sizeof(battery_markup), "%s", markup);
+    else
+        snprintf(brightness_markup, sizeof(brightness_markup), "%s", markup);
 }
 static void widget_allocation(Widget *widget, Allocation *allocation)
 {
@@ -347,7 +365,11 @@ static void widget_size(Widget *widget, int width, int height)
 }
 static void layout_move(Widget *layout, Widget *widget, int x, int y)
 {
-    (void)layout; (void)widget; (void)x; (void)y;
+    (void)layout;
+    if (widget == &test_widgets[22]) {
+        battery_x = x;
+        battery_y = y;
+    }
 }
 static void reader_set_above(Widget *widget, Bool above)
 {
@@ -357,10 +379,12 @@ static void reader_set_above(Widget *widget, Bool above)
 static void widget_hide(Widget *widget)
 {
     hidden_widget = widget;
+    if (widget == &test_widgets[22]) battery_visible = false;
 }
 static void widget_show_all(Widget *widget)
 {
     shown_widget = widget;
+    if (widget == &test_widgets[22]) battery_visible = true;
 }
 static void widget_focus(Widget *widget)
 {
@@ -370,6 +394,24 @@ static void stop_loading(Widget *view)
 {
     (void)view;
     ++stops;
+}
+static void *default_session(void)
+{
+    return &session_value;
+}
+static void abort_session(void *session)
+{
+    assert(session == &session_value);
+    ++session_aborts;
+    loads_when_aborted = loads;
+    if (retry_test_app) {
+        assert(retry_test_app->error_visible);
+        GError old_error = {1, WEBKIT_NETWORK_ERROR_CANCELLED, NULL};
+        assert(on_load_error(retry_test_app->view, &main_frame_value, NULL, &old_error,
+                             retry_test_app));
+        on_load_finish(retry_test_app->view, &main_frame_value, retry_test_app);
+        assert(retry_test_app->error_visible && !retry_test_app->loaded);
+    }
 }
 static void main_quit(void)
 {
@@ -434,6 +476,8 @@ static void configure_stubs(void)
     api.gtk_widget_show = widget_show_all;
     api.gtk_widget_grab_focus = widget_focus;
     api.webkit_web_view_stop_loading = stop_loading;
+    api.webkit_get_default_session = default_session;
+    api.soup_session_abort = abort_session;
     api.gtk_main_quit = main_quit;
     api.g_get_monotonic_time = monotonic_time;
     api.webkit_network_error_quark = network_quark;
@@ -713,6 +757,61 @@ static void setup_menu_app(App *app)
     view_uri = frame_uri = SITE_URL;
 }
 
+static void test_battery_menu(void)
+{
+    App app = {0};
+    setup_menu_app(&app);
+    app.battery_badge = &test_widgets[22];
+    app.battery_label = &test_widgets[23];
+    app.loaded = true;
+    battery_available = true;
+    battery_percent = 67;
+    battery_reads = 0;
+    battery_visible = false;
+
+    update_native_entry(&app);
+    assert(!battery_visible && battery_reads == 0);
+    show_menu(&app);
+    assert(app.menu_open && battery_visible && battery_reads == 1);
+    assert(strstr(battery_markup, "电量 67%"));
+    show_menu(&app);
+    assert(battery_reads == 1);
+    hide_menu(&app);
+    assert(!battery_visible);
+
+    battery_percent = 0;
+    show_menu(&app);
+    assert(battery_reads == 2 && strstr(battery_markup, "电量 0%"));
+    hide_menu(&app);
+    battery_percent = 100;
+    show_menu(&app);
+    assert(battery_reads == 3 && strstr(battery_markup, "电量 100%"));
+    hide_menu(&app);
+
+    battery_percent = 101; /* Reject even if a backend reports success. */
+    show_menu(&app);
+    assert(strstr(battery_markup, "电量未知"));
+    hide_menu(&app);
+    battery_available = false;
+    show_menu(&app);
+    assert(battery_visible && strstr(battery_markup, "电量未知"));
+    /* Tapping the badge itself is a native dismissal, never a page action. */
+    assert(on_reader_area_press(app.battery_badge, NULL, &app));
+    assert(on_reader_area_release(app.battery_badge, NULL, &app));
+    assert(!app.menu_open && !battery_visible);
+
+    size_count = 0;
+    size_reader_layout(&app, 800, 1003);
+    assert(size_count == 5);
+    assert(sized_widgets[0] == app.reader_area && sized_heights[0] == 1003);
+    assert(sized_widgets[2] == app.menu && sized_heights[2] == MENU_HEIGHT);
+    assert(sized_widgets[3] == app.battery_badge &&
+           sized_widths[3] == BATTERY_BADGE_WIDTH && sized_heights[3] == BATTERY_BADGE_HEIGHT);
+    assert(battery_x == 800 - BATTERY_BADGE_WIDTH && battery_y == MENU_HEIGHT);
+    battery_available = true;
+    battery_percent = 67;
+}
+
 static void test_native_menu(void)
 {
     App app = {0};
@@ -865,6 +964,8 @@ static void test_brightness_panel(void)
     app.brightness_exit = &test_widgets[19];
     app.brightness_label = &test_widgets[20];
     app.brightness_track = &test_widgets[21];
+    app.battery_badge = &test_widgets[22];
+    app.battery_label = &test_widgets[23];
     app.loaded = true;
     app.options.mapped_input = true;
     app.options.awake_file = "/";
@@ -874,8 +975,10 @@ static void test_brightness_panel(void)
     light_write_result = FRONTLIGHT_OK;
 
     show_menu(&app);
+    assert(battery_visible);
     on_menu_action(app.menu_brightness, &app);
     assert(app.menu_open && app.brightness_open && shown_widget == app.brightness_panel);
+    assert(!battery_visible);
     assert(reader_above && app.brightness_pending && !app.brightness_known);
     assert(strstr(brightness_markup, "读取中") && app.brightness_display == -1);
     assert(!brightness_sensitive[0] && !brightness_sensitive[1]);
@@ -930,6 +1033,7 @@ static void test_brightness_panel(void)
     unsigned stale_token = app.brightness_latest_token;
     on_brightness_action(app.brightness_back, &app);
     assert(app.menu_open && !app.brightness_open && shown_widget == app.menu && reader_above);
+    assert(battery_visible);
     assert(light_cancels == 1);
     draws = brightness_draws;
     fake_frontlight.result = (FrontlightAsyncResult){stale_token, FRONTLIGHT_OK, 19};
@@ -1000,8 +1104,10 @@ static void test_document_failure(void)
     for (size_t i = 0; i < 3; ++i) app.actions[i] = &test_widgets[i];
     expected_load = SITE_URL;
     loads = 0;
+    session_aborts = 0;
     start_site_load(&app);
     assert(app.request_started && loads == 1 && app.load_deadline == now_us + LOAD_TIMEOUT_US);
+    assert(session_aborts == 0);
     GError cancelled = {1, WEBKIT_NETWORK_ERROR_CANCELLED, NULL};
     assert(on_load_error(app.view, &main_frame_value, NULL, &cancelled, &app));
     assert(!app.error_visible && !stops);
@@ -1014,9 +1120,17 @@ static void test_document_failure(void)
     assert(focused_widget == app.error_retry && stops == 1);
     assert(!app.compat_requested && !quits);
 
+    retry_test_app = &app;
     on_error_action(app.error_retry, &app);
+    retry_test_app = NULL;
     assert(!app.error_visible && !app.load_failed && loads == 2);
+    assert(session_aborts == 1 && loads_when_aborted == 1);
     assert(hidden_widget == app.error_panel && shown_widget == app.view);
+    /* A late finish from the cancelled attempt is not proof of a new
+     * document, even if WebKit still reports the previous HTTPS URI. */
+    view_uri = frame_uri = SITE_URL;
+    on_load_finish(app.view, &main_frame_value, &app);
+    assert(!app.loaded && !app.committed && app.load_deadline);
     now_us = app.load_deadline;
     assert(poll_signals(&app));
     assert(app.error_visible && !app.load_deadline && stops == 2);
@@ -1043,6 +1157,8 @@ static void test_document_ready_before_finish(void)
     view_load_status = 1; /* WebKit LoadCommitted. */
     start_site_load(&app);
     on_load_start(app.view, &main_frame_value, &app);
+    on_load_finish(app.view, &main_frame_value, &app);
+    assert(!app.loaded && !app.committed && app.load_deadline && evaluations == 0);
     on_load_commit(app.view, &main_frame_value, &app);
     assert(app.committed && !app.loaded && app.load_deadline && evaluations == 0);
     document_ready = true;
@@ -1274,6 +1390,7 @@ int main(int argc, char **argv)
     test_reader_diagnostic_codes();
     test_whisper_touch_title();
     test_native_menu();
+    test_battery_menu();
     test_hotspot();
     test_brightness_panel();
     test_document_failure();
