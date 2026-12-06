@@ -7,7 +7,6 @@ import argparse
 from html.parser import HTMLParser
 import json
 from pathlib import Path, PurePosixPath
-import shlex
 import stat
 import struct
 import subprocess
@@ -45,9 +44,9 @@ PAYLOAD_DIRS = ("bin", "input", "native", "waf")
 DEV_NAMES = {"__pycache__", "tests", "node_modules"}
 DEV_SUFFIXES = {".a", ".log", ".new", ".o", ".pyc", ".pyo", ".swp", ".tmp", ".zip"}
 MENU_ACTIONS = {
-    ("bin/launch.sh", "normal"),
-    ("bin/launch.sh", "no-framework"),
-    ("bin/exit.sh",),
+    "./bin/launch.sh normal": "bin/launch.sh",
+    "./bin/launch.sh no-framework": "bin/launch.sh",
+    "./bin/exit.sh": "bin/exit.sh",
 }
 
 
@@ -129,18 +128,18 @@ def check_menu(files: dict[str, Path]) -> None:
         params = item.get("params", "")
         if not isinstance(action, str) or not isinstance(params, str):
             raise PackageError("KUAL action and params must be strings")
-        try:
-            command = tuple(shlex.split(action) + shlex.split(params))
-        except ValueError as error:
-            raise PackageError(f"Invalid KUAL action: {action}") from error
-        if command:
-            command = (PurePosixPath(command[0]).as_posix(), *command[1:])
-        if not command or command[0] not in files or not command[0].startswith("bin/"):
-            raise PackageError(f"Missing KUAL action script: {action}")
-        if not files[command[0]].stat().st_mode & stat.S_IXUSR:
-            raise PackageError(f"KUAL action is not executable: {action}")
-        actions.add(command)
-    if not MENU_ACTIONS <= actions:
+        # KUAL concatenates action and params into a shell command. Always
+        # run the fixed local scripts via the system interpreter so the menu
+        # also works when /mnt/us is mounted noexec.
+        if action != "/bin/sh":
+            raise PackageError("KUAL action must use /bin/sh")
+        script = MENU_ACTIONS.get(params)
+        if script is None:
+            raise PackageError(f"Invalid KUAL fixed script parameters: {params}")
+        if script not in files:
+            raise PackageError(f"Missing KUAL action script: {script}")
+        actions.add(params)
+    if actions != set(MENU_ACTIONS):
         raise PackageError("KUAL menu must include both launch modes and the exit action")
 
 

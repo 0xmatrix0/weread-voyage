@@ -26,9 +26,9 @@ class PackageTests(unittest.TestCase):
                 {
                     "name": "页航",
                     "items": [
-                        {"name": "打开微信读书", "action": "./bin/launch.sh", "params": "normal"},
-                        {"name": "no framework", "action": "./bin/launch.sh", "params": "no-framework"},
-                        {"name": "Exit · 返回首页", "action": "./bin/exit.sh"},
+                        {"name": "打开微信读书", "action": "/bin/sh", "params": "./bin/launch.sh normal"},
+                        {"name": "no framework", "action": "/bin/sh", "params": "./bin/launch.sh no-framework"},
+                        {"name": "Exit · 返回首页", "action": "/bin/sh", "params": "./bin/exit.sh"},
                     ],
                 }
             ]
@@ -106,9 +106,21 @@ class PackageTests(unittest.TestCase):
                     self.assertEqual(mode, stat.S_IFREG | 0o644)
 
     def test_missing_menu_action(self):
-        self.menu["items"][0]["items"][1]["params"] = "unknown"
+        del self.menu["items"][0]["items"][1]
         self.write("menu.json", json.dumps(self.menu))
         with self.assertRaisesRegex(build_package.PackageError, "both launch modes"):
+            build_package.validate(self.extension)
+
+    def test_direct_script_action_is_rejected(self):
+        self.menu["items"][0]["items"][0].update(action="./bin/launch.sh", params="normal")
+        self.write("menu.json", json.dumps(self.menu))
+        with self.assertRaisesRegex(build_package.PackageError, "must use /bin/sh"):
+            build_package.validate(self.extension)
+
+    def test_action_arguments_must_be_fixed(self):
+        self.menu["items"][0]["items"][0]["params"] = "./bin/launch.sh normal unexpected"
+        self.write("menu.json", json.dumps(self.menu))
+        with self.assertRaisesRegex(build_package.PackageError, "fixed script parameters"):
             build_package.validate(self.extension)
 
     def test_missing_waf_resource(self):

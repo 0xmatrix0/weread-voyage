@@ -5,21 +5,22 @@
       "items": [
         {
           "name": "打开微信读书",
-          "action": "./bin/launch.sh",
-          "params": "normal",
+          "action": "/bin/sh",
+          "params": "./bin/launch.sh normal",
           "exitmenu": true,
           "status": false
         },
         {
           "name": "no framework",
-          "action": "./bin/launch.sh",
-          "params": "no-framework",
+          "action": "/bin/sh",
+          "params": "./bin/launch.sh no-framework",
           "exitmenu": true,
           "status": false
         },
         {
           "name": "Exit · 返回首页",
-          "action": "./bin/exit.sh",
+          "action": "/bin/sh",
+          "params": "./bin/exit.sh",
           "exitmenu": true,
           "status": false
         }
