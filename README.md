@@ -6,7 +6,7 @@
 
 ## 安装
 
-1. 下载预览安装包并解压。[下载 ZIP](https://github.com/0xmatrix0/weread-voyage/releases/download/v0.1.0-preview.6/weread-voyage-preview.zip)
+1. 下载预览安装包并解压。[下载 ZIP](https://github.com/0xmatrix0/weread-voyage/releases/download/v0.1.0-preview.7/weread-voyage-preview.zip)
 2. 用 USB 连接已越狱、已安装 KUAL 的 Voyage，将 `extensions/weread-voyage/` 复制到 Kindle 磁盘根目录的 `extensions/` 下。
    从旧预览版升级时合并覆盖扩展文件即可，保留自己的设置文件。无需卸载，卸载会清理本地会话。
 3. 安全弹出设备，选择 **KUAL → 页航 → 打开微信读书**。按网页提示扫码即可阅读。

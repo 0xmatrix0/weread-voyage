@@ -35,7 +35,7 @@ GTK 宿主的 `mapped` 模式在确认设备唤醒、阅读窗口聚焦且书页
 
 从 preview.5 升级后，重新打开 KUAL 并选「页航 → 打开微信读书」。此前选过的兼容模式只影响当次会话。若仍出现「无法启动程序」，退出后通过 USB 复制扩展目录中的 `last-launch.txt`。其中 `gtk_probe_status=0` 表示探测通过；`gtk_exit_status=139` 通常表示正式进程收到 SIGSEGV。`gtk_start_stage` 记录宿主最后进入的启动阶段，不能单独定位崩溃函数。`mesquite_status` 和 `mesquite_start_status` 分别记录兼容窗口的启动结果与系统启动命令返回码。
 
-- **USB 退出（preview.2 起）**：连接 Kindle 到电脑，在 `extensions/weread-voyage/` 新建名为 `exit.request` 的文件（可为空，文件名不要带 `.txt`），或将[退出请求文件](https://github.com/0xmatrix0/weread-voyage/releases/download/v0.1.0-preview.6/exit.request)复制到该目录，然后安全弹出设备。扩展检测到请求后会退出并清理它。此操作保留登录会话。
+- **USB 退出（preview.2 起）**：连接 Kindle 到电脑，在 `extensions/weread-voyage/` 新建名为 `exit.request` 的文件（可为空，文件名不要带 `.txt`），或将[退出请求文件](https://github.com/0xmatrix0/weread-voyage/releases/download/v0.1.0-preview.7/exit.request)复制到该目录，然后安全弹出设备。扩展检测到请求后会退出并清理它。此操作保留登录会话。
 - `last-launch.txt` 自动记录最近一次启动的实际后端和输入方式。若看到官方底栏或按键无反应，查看 `backend=gtk` 或 `backend=mesquite`；`fallback` 和 `gtk_probe_status` 可帮助定位为何切换窗口。收集该文件无需提前开启日志。
 
 - 需要采集日志时，先退出阅读，通过 USB 在扩展根目录创建空文件 `diagnostics.enable`。再次启动并复现问题后，退出阅读并取回同目录的 `diagnostics.log`。删除 `diagnostics.enable` 关闭诊断。
@@ -63,7 +63,9 @@ sh /mnt/us/extensions/weread-voyage/bin/uninstall.sh
 
 ## 开发环境的验证范围
 
-- preview.6 在模拟的 GTK 启动退出码 139、兼容窗口失败及随后重开的场景中，检查了故障状态、Cookie 文件与原厂应用注册。GTK 图形测试实际操作错误页的「重试」后重新加载了页面，并检查了菜单上的 0%、67%、100% 和读数缺失时的屏幕像素。该设备报告的段错误仍需用实机的启动阶段定位。
+- preview.7 在 192 DPI、Sans 14 的 GTK2 虚拟显示环境复现了旧版电量文字在右侧截断的问题。新版的「电量 8%」「电量 88%」「电量 100%」分别与独立渲染的完整标签比较，三个读数的数字和百分号均完整可见。
+
+- preview.6 在模拟的 GTK 启动退出码 139、兼容窗口失败及随后重开的场景中，检查了故障状态、Cookie 文件与原厂应用注册。GTK 图形测试实际操作错误页的「重试」后重新加载了页面，并检查了菜单上的 0%、67%、100% 和读数缺失时的屏幕像素。用户随后确认升级后可以正常启动，旧版段错误的触发位置仍未确定。
 
 - preview.5 的常规入口使用 Voyage 5.13.6 原厂工具栏所用的 `quick_actions` 面板。固件中的 `search_bar.js`、`quick_actions.js` 和 `libpillow.so.1` 确认了面板名、位置、宽度和 `com.lab126.pillow/customDialog` 的参数格式。`/etc/upstart/pillow.conf` 指定原生 GUI 停止时关闭 Pillow，因此精简模式直接使用页航面板。常规模式下原厂面板能否盖在阅读窗口上、收起后 PagePress 能否立即恢复，仍需真机验证。[Voyage 5.13.6 原厂固件](https://s3.amazonaws.com/firmwaredownloads/update_kindle_voyage_5.13.6.bin)
 
