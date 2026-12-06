@@ -145,12 +145,15 @@ def serve_fixture(cert, key, events, fixture_state, stack):
     stack.callback(server.shutdown)
 
 
-def start_display(stack, width, height):
+def start_display(stack, width, height, dpi=None):
     reader, writer = os.pipe()
     try:
+        arguments = ["Xvfb", "-displayfd", str(writer), "-screen", "0",
+                     f"{width}x{height}x24", "-nolisten", "tcp"]
+        if dpi is not None:
+            arguments.extend(["-dpi", str(dpi)])
         xvfb = subprocess.Popen(
-            ["Xvfb", "-displayfd", str(writer), "-screen", "0", f"{width}x{height}x24",
-             "-nolisten", "tcp"],
+            arguments,
             pass_fds=(writer,), stdout=subprocess.DEVNULL,
         )
         stack.callback(stop_process, xvfb)
@@ -212,8 +215,63 @@ def screen_pixel(display, x, y):
     return screen_region(display, x, y, 1, 1)[0]
 
 
+def glyph_mask(pixels, width):
+    dark = {(index % width, index // width) for index, color in enumerate(pixels)
+            if max(color >> 16 & 255, color >> 8 & 255, color & 255) < 96}
+    if not dark:
+        return 0, 0, set()
+    min_x, max_x = min(x for x, _ in dark), max(x for x, _ in dark)
+    min_y, max_y = min(y for _, y in dark), max(y for _, y in dark)
+    return (max_x - min_x + 1, max_y - min_y + 1,
+            {(x - min_x, y - min_y) for x, y in dark})
+
+
+def glyph_overlap(reference, actual):
+    """Compare the complete raster and its rightmost suffix."""
+    width, _, expected = reference
+    _, _, observed = actual
+    tail = {(x, y) for x, y in expected if x >= width - max(12, width // 4)}
+    best = (0.0, 0.0)
+    for dx in (-1, 0, 1):
+        for dy in (-1, 0, 1):
+            shifted = {(x + dx, y + dy) for x, y in observed}
+            overlap = len(expected & shifted) / len(expected | shifted)
+            tail_recall = len(tail & shifted) / len(tail)
+            best = max(best, (overlap, tail_recall))
+    return best
+
+
 @unittest.skipUnless(os.environ.get("WEREAD_GTK_GUI_TEST") == "1", "optional GTK GUI test")
 class GtkGuiTest(unittest.TestCase):
+    def battery_references(self, program, env):
+        """Capture an unobstructed, naturally allocated label on the same display."""
+        references = {}
+        for value in (8, 88, 100):
+            with subprocess.Popen([str(program), str(value)], env=env, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, text=True) as process:
+                try:
+                    self.assertTrue(select.select([process.stdout], [], [], 5)[0],
+                                    "Reference GTK label did not allocate")
+                    req_width, req_height, alloc_width, alloc_height = map(
+                        int, process.stdout.readline().split())
+                    self.assertGreaterEqual(alloc_width, req_width)
+                    self.assertGreaterEqual(alloc_height, req_height)
+                    self.assertGreater(req_width, 132)
+                    window = command("xdotool", "search", "--onlyvisible", "--name",
+                                     "Weread battery glyph reference", env=env,
+                                     capture_output=True, text=True).stdout.strip().splitlines()[0]
+                    geometry = dict(line.split("=", 1) for line in command(
+                        "xdotool", "getwindowgeometry", "--shell", window, env=env,
+                        capture_output=True, text=True).stdout.splitlines())
+                    x, y, width, height = (int(geometry[key]) for key in ("X", "Y", "WIDTH", "HEIGHT"))
+                    time.sleep(0.1)
+                    mask = glyph_mask(screen_region(env["DISPLAY"], x, y, width, height), width)
+                    self.assertGreater(mask[0], 132, "Font/DPI did not exercise the wide glyph case")
+                    references[value] = (req_width, req_height, mask)
+                finally:
+                    stop_process(process)
+        return references
+
     def test_native_menu_and_reader_input(self):
         if not Path("/.dockerenv").is_file() or os.geteuid() != 0:
             self.skipTest("requires an isolated root-owned Linux Docker container")
@@ -241,6 +299,10 @@ class GtkGuiTest(unittest.TestCase):
                 "cc", "-shared", "-fPIC", "-std=c99", "-Wall", "-Wextra", "-Werror", "-O2",
                 str(ROOT / "tests/fake_lipc_frontlight.c"), "-o", str(light_library),
             )
+            reference_program = directory / "battery-reference"
+            command("cc", "-std=gnu99", "-Wall", "-Wextra", "-Werror",
+                    str(ROOT / "tests/gtk_battery_reference.c"), "-o", str(reference_program),
+                    "-l:libgtk-x11-2.0.so.0")
             env = {key: value for key, value in os.environ.items() if key.lower() not in
                    ("http_proxy", "https_proxy", "all_proxy", "no_proxy")}
             cert, key = install_test_trust(directory, stack)
@@ -250,35 +312,45 @@ class GtkGuiTest(unittest.TestCase):
 
             # The non-divisible height tests the integer 20% boundary. Its toolbar
             # includes a canvas that the adapter must preserve with its real controls.
-            for width, height, mixed, fake_lipc, quick_result in (
-                (1080, 1440, False, True, None),
-                (800, 1003, True, True, 0),
-                (600, 900, False, False, 1),
+            for width, height, mixed, fake_lipc, quick_result, large_font in (
+                (1080, 1440, False, True, None, False),
+                (800, 1003, True, True, 0, False),
+                (600, 900, False, False, 1, False),
+                (1080, 1440, False, False, None, True),
             ):
                 with self.subTest(width=width, height=height, mixed=mixed,
-                                  fake_lipc=fake_lipc), ExitStack() as case_stack:
+                                  fake_lipc=fake_lipc, large_font=large_font), ExitStack() as case_stack:
                     events.clear()
                     fixture_state["mixed"] = mixed
-                    fixture_state["fail_main"] = not fake_lipc
+                    fixture_state["fail_main"] = not fake_lipc and not large_font
                     fixture_state["main_failures"] = 0
                     fixture_state["main_successes"] = 0
-                    if fake_lipc:
+                    if large_font:
+                        battery_file.write_text("8\n")
+                    elif fake_lipc:
                         battery_file.write_text("67\n" if not mixed else "85\n")
                     else:
                         battery_file.unlink(missing_ok=True)
-                    case_dir = directory / f"{width}x{height}"
+                    case_dir = directory / (f"{width}x{height}-large" if large_font else f"{width}x{height}")
                     case_dir.mkdir()
                     case_env = env.copy()
-                    case_env["DISPLAY"] = start_display(case_stack, width, height)
+                    references = None
+                    if large_font:
+                        gtk_rc = case_dir / "gtk-large-font.rc"
+                        gtk_rc.write_text('gtk-font-name = "Sans 14"\ngtk-xft-dpi = 196608\n')
+                        case_env["GTK2_RC_FILES"] = str(gtk_rc)
+                    case_env["DISPLAY"] = start_display(case_stack, width, height, 192 if large_font else None)
+                    if large_font:
+                        references = self.battery_references(reference_program, case_env)
                     probe = subprocess.run([str(host), "--probe"], env=case_env, capture_output=True,
                                            timeout=15)
                     self.assertEqual(probe.returncode, 0, probe.stderr.decode())
                     self.exercise_window(host, case_env, case_dir, events, case_stack,
                                          width, height, mixed, light_library if fake_lipc else None,
-                                         quick_result, battery_file, fixture_state)
+                                         quick_result, battery_file, fixture_state, references)
 
     def exercise_window(self, host, env, directory, events, stack, width, height, mixed,
-                        light_library, quick_result, battery_file, fixture_state):
+                        light_library, quick_result, battery_file, fixture_state, references):
         light_state = directory / "light-level"
         light_operations = directory / "light-operations"
         fail_read = directory / "light-fail-read"
@@ -561,8 +633,13 @@ class GtkGuiTest(unittest.TestCase):
                      f"Menu did not report battery state {battery}")
 
         def badge_pixels():
-            return screen_region(env["DISPLAY"], offset_x + width - 132, offset_y + 64,
-                                 132, 32)
+            return screen_region(env["DISPLAY"], offset_x + width - 256, offset_y + 64,
+                                 256, 96)
+
+        def badge_geometry():
+            matches = re.findall(r"battery badge x=(\d+) y=(\d+) width=(\d+) height=(\d+)", logs())
+            self.assertTrue(matches, "Battery badge geometry was not reported")
+            return tuple(map(int, matches[-1]))
 
         def badge_text(pixels):
             return bytes(max(color >> 16 & 255, color >> 8 & 255, color & 255) < 80
@@ -639,6 +716,40 @@ class GtkGuiTest(unittest.TestCase):
         self.assertIn("state-login", names())
         resize_count = len(records("resize:"))
         self.assertTrue(all(item == expected_viewport for item in records("resize:")))
+
+        if references:
+            for value, (req_width, req_height, reference) in references.items():
+                with self.subTest(battery=value):
+                    battery_file.write_text(f"{value}\n")
+                    open_menu(compact=True)
+                    time.sleep(0.25)
+                    bx, by, bw, bh = badge_geometry()
+                    visible_width = min(bw, width - bx)
+                    visible_height = min(bh, height - by)
+                    actual = glyph_mask(screen_region(
+                        env["DISPLAY"], offset_x + bx, offset_y + by,
+                        visible_width, visible_height), visible_width)
+                    outside_close(width // 2, height // 2)
+                    overlap, tail_recall = glyph_overlap(reference, actual)
+                    print(f"Battery {value}% at 192 DPI: reference {reference[0]}x{reference[1]}, "
+                          f"screen {actual[0]}x{actual[1]}, overlap {overlap:.3f}, "
+                          f"suffix recall {tail_recall:.3f}")
+                    self.assertEqual(bx + bw, width)
+                    self.assertGreaterEqual(bw, req_width)
+                    self.assertGreaterEqual(bh, req_height)
+                    self.assertLessEqual(abs(actual[0] - reference[0]), 1,
+                                         "Battery text is clipped horizontally")
+                    self.assertLessEqual(abs(actual[1] - reference[1]), 1,
+                                         "Battery text is clipped vertically")
+                    self.assertGreaterEqual(overlap, 0.95)
+                    self.assertGreaterEqual(tail_recall, 0.99,
+                                            "Rightmost percentage glyph is incompletely visible")
+                    self.assertEqual(len(records("resize:")), resize_count)
+            open_menu(compact=True)
+            menu_cell(5)
+            self.assertEqual(process.wait(timeout=5), 0, logs())
+            self.assertIn("menu exit clicked", logs())
+            return
 
         # The compact native overlay remains reachable in the login/unknown state.
         closed_badge = badge_pixels()
@@ -884,7 +995,8 @@ class GtkGuiTest(unittest.TestCase):
         battery_file.write_text(f"{initial_battery}\n")
         open_menu()
         wait_badge(closed_badge)
-        outside_close(width - 66, 80)
+        badge_x, badge_y, badge_width, badge_height = badge_geometry()
+        outside_close(badge_x + badge_width // 2, badge_y + badge_height // 2)
         wait_reader()
         wait_badge_hidden(closed_badge)
         self.assertEqual(records("page-"), before_page)
