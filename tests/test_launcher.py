@@ -25,6 +25,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+from urllib.parse import urlsplit, unquote
 
 name = Path(sys.argv[0]).name
 args = sys.argv[1:]
@@ -93,13 +94,25 @@ elif name == "status":
 elif name == "stop":
     event("gui stop")
     put("gui", "stopped")
+    (root / "framework.ready").unlink(missing_ok=True)
 elif name == "start":
     event("gui start")
     put("gui", "running")
+    put("framework.ready_at", time.time() + float(os.environ.get("MOCK_FRAMEWORK_DELAY", "0")))
 elif name == "eips":
     event("notice " + args[-1])
 elif name == "lipc-get-prop":
-    if args[1] == "state":
+    if args[0] == "-i":
+        args = args[1:]
+    if args[1] == "frameworkStarted":
+        if os.environ.get("MOCK_FRAMEWORK_UNAVAILABLE") == "yes":
+            sys.exit(1)
+        ready = get("gui") == "running" and time.time() >= float(get("framework.ready_at", "0"))
+        if ready and not (root / "framework.ready").exists():
+            put("framework.ready", "yes")
+            event("framework ready")
+        print(1 if ready else 0)
+    elif args[1] == "state":
         print(get("power-state", "active"))
     elif args[1] == "activeApp":
         print(get("activeApp", "com.lab126.booklet.home"))
@@ -116,6 +129,10 @@ elif name == "lipc-set-prop":
             sys.exit(1)
         sys.exit(0)
     if prop == "start" and value == "app://com.github.wereadvoyage.reader":
+        if os.environ.get("MOCK_REQUIRE_FRAMEWORK") == "yes" and (
+                get("gui") != "running" or time.time() < float(get("framework.ready_at", "0"))):
+            event("mesquite attempted before framework")
+            sys.exit(1)
         if os.environ.get("MOCK_MESQUITE") == "fail":
             event("mesquite start rejected")
             sys.exit(1)
@@ -155,7 +172,11 @@ elif name == "pidof":
         print(active_pid())
 elif name == "mesquite":
     event("mesquite running")
-    docroot = Path(args[args.index("-c") + 1])
+    config_uri = args[args.index("-c") + 1]
+    if not config_uri.startswith("file:///"):
+        event("mesquite rejected bare config path")
+        sys.exit(2)
+    docroot = Path(unquote(urlsplit(config_uri).path))
     put("mesquite.docroot", str(docroot))
     pid_dir = proc / str(os.getpid())
     pid_dir.mkdir(exist_ok=True)
@@ -193,10 +214,20 @@ elif name == "weread-host":
         put("host.quick-settings-helper", args[args.index("--quick-settings-helper") + 1])
     put("host.preference-file", args[args.index("--pagepress-preference-file") + 1])
     event("gtk run " + args[args.index("--input") + 1])
+    ready_file = Path(args[args.index("--ready-file") + 1])
+    stage = Path(str(ready_file) + ".stage")
+    if os.environ.get("MOCK_GTK_RUN_EXIT"):
+        stage.write_text(os.environ.get("MOCK_GTK_START_STAGE", "certman"))
+        event("gtk startup exited")
+        sys.exit(int(os.environ["MOCK_GTK_RUN_EXIT"]))
     cookie = Path(args[args.index("--cookie-file") + 1])
     cookie.touch()
-    Path(args[args.index("--ready-file") + 1]).touch()
+    stage.write_text("site-load")
+    ready_file.touch()
     while True:
+        if (root / "gtk-crash.request").exists():
+            event("gtk runtime crashed")
+            sys.exit(139)
         if (root / "gtk-compatible.request").exists():
             event("gtk compatibility requested")
             sys.exit(75)
@@ -253,6 +284,7 @@ class LauncherTests(unittest.TestCase):
             "REAL_PS": shutil.which("ps"),
             "WEREAD_POLL_SECONDS": ".1",
             "WEREAD_START_TIMEOUT": "25",
+            "WEREAD_FRAMEWORK_TIMEOUT": "3",
             "WEREAD_MESQUITE": str(self.mocks / "mesquite"),
             "MOCK_MESQUITE_EXEC": str(self.mocks / "mesquite"),
             "MOCK_GTK": "yes",
@@ -299,7 +331,11 @@ class LauncherTests(unittest.TestCase):
         self.wait_for(lambda: "input enable" in self.events())
 
     def completed(self):
-        self.wait_for(lambda: "home" in self.events() and not self.session.exists())
+        self.wait_for(lambda: not self.session.exists() and
+                      self.launch_status().get("launch_result") in ("closed", "failed", "recovered"))
+        active = self.root / "activeApp"
+        if active.exists():
+            self.assertEqual(active.read_text(), HOME_APP)
 
     def test_menu_groups_three_actions(self):
         items = json.loads((SOURCE / "menu.json").read_text())["items"]
@@ -378,7 +414,9 @@ class LauncherTests(unittest.TestCase):
         self.assertNotIn("gui stop", self.events())
         self.assertEqual((self.root / "gui").read_text(), "running")
 
-    def test_gtk_explicit_compatibility_keeps_no_framework_session(self):
+    def test_gtk_explicit_compatibility_restores_framework_before_start(self):
+        self.env["MOCK_FRAMEWORK_DELAY"] = "1"
+        self.env["MOCK_REQUIRE_FRAMEWORK"] = "yes"
         self.run_script("launch.sh", "no-framework")
         self.ready()
         self.assertEqual((self.root / "gui").read_text(), "stopped")
@@ -387,7 +425,11 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual((self.session / "backend").read_text().strip(), "mesquite")
         self.assertEqual(self.events().count("gtk run adapter"), 1)
         self.assertEqual(self.events().count("mesquite start"), 1)
-        self.assertNotIn("gui start", self.events())
+        self.assertEqual((self.root / "gui").read_text(), "running")
+        self.assertLess(self.events().index("input restore"), self.events().index("gui start"))
+        self.assertLess(self.events().index("gui start"), self.events().index("framework ready"))
+        self.assertLess(self.events().index("framework ready"), self.events().index("mesquite start"))
+        self.assertNotIn("mesquite attempted before framework", self.events())
         self.assertNotIn("home", self.events())
         self.run_script("exit.sh")
         self.completed()
@@ -402,6 +444,50 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(self.events().count("mesquite start rejected"), 1)
         self.assertEqual(self.events().count("gtk run adapter"), 1)
         self.assertEqual((self.root / "gui").read_text(), "running")
+
+    def test_gtk_startup_signal_and_mesquite_failure_preserve_cookie_and_relaunch(self):
+        self.data.mkdir(parents=True)
+        cookie = self.data / "cookies.txt"
+        cookie.write_text("existing-login")
+        self.env["MOCK_GTK_RUN_EXIT"] = "139"
+        self.env["MOCK_GTK_START_STAGE"] = "certman"
+        self.env["MOCK_MESQUITE"] = "fail"
+        self.run_script("launch.sh", "normal")
+        self.completed()
+        status = self.launch_status()
+        self.assertEqual(status["gtk_probe_status"], "0")
+        self.assertEqual(status["gtk_exit_status"], "139")
+        self.assertEqual(status["gtk_start_stage"], "certman")
+        self.assertEqual(status["mesquite_status"], "start-rejected")
+        self.assertEqual(status["mesquite_start_status"], "1")
+        self.assertEqual(status["launch_result"], "failed")
+        self.assertEqual(cookie.read_text(), "existing-login")
+
+        registry_bytes = self.db.read_bytes()
+        del self.env["MOCK_GTK_RUN_EXIT"]
+        self.run_script("launch.sh", "normal")
+        self.ready()
+        self.wait_for(lambda: self.launch_status().get("launch_phase") == "ready")
+        self.assertEqual(self.db.read_bytes(), registry_bytes)
+        self.assertEqual(self.launch_status()["backend"], "gtk")
+        self.assertEqual(self.launch_status()["gtk_start_stage"], "site-load")
+        self.assertEqual(self.events().count("mesquite start rejected"), 1)
+        self.run_script("exit.sh")
+        self.completed()
+        self.assertEqual(cookie.read_text(), "existing-login")
+
+    def test_gtk_runtime_crash_publishes_failed_stage_and_status(self):
+        self.run_script("launch.sh", "normal")
+        self.ready()
+        self.wait_for(lambda: self.launch_status().get("launch_phase") == "ready")
+        (self.root / "gtk-crash.request").touch()
+        self.completed()
+        status = self.launch_status()
+        self.assertEqual(status["backend"], "gtk")
+        self.assertEqual(status["gtk_exit_status"], "139")
+        self.assertEqual(status["gtk_start_stage"], "site-load")
+        self.assertEqual(status["launch_result"], "failed")
+        self.assertNotIn("mesquite start", self.events())
 
     def test_gtk_normal_child_exit_does_not_fallback(self):
         self.run_script("launch.sh", "normal")
@@ -420,6 +506,68 @@ class LauncherTests(unittest.TestCase):
         self.assertIn("gui start", self.events())
         self.assertIn("mesquite start rejected", self.events())
 
+    def test_normal_gtk_does_not_require_registry_or_waf_configuration(self):
+        self.db.unlink()
+        (self.app / "waf/config.xml").unlink()
+        self.run_script("launch.sh", "normal")
+        self.ready()
+        self.wait_for(lambda: self.launch_status().get("launch_phase") == "ready")
+        self.assertFalse(self.db.exists())
+        self.assertFalse(self.waf.exists())
+        self.assertEqual(self.launch_status()["backend"], "gtk")
+        self.run_script("exit.sh")
+        self.completed()
+
+    def test_normal_gtk_leaves_registry_untouched_and_compat_migrates_own_uri(self):
+        with sqlite3.connect(self.db) as connection:
+            connection.executescript("""
+                CREATE TABLE mimetypes (mimeType TEXT PRIMARY KEY);
+                CREATE TABLE interfaces (interface TEXT PRIMARY KEY);
+                CREATE TABLE associations (
+                    contentId TEXT, interface TEXT, handlerId TEXT, defaultAssoc INTEGER
+                );
+                INSERT INTO handlerIds VALUES ('fixture.kual');
+                INSERT INTO properties VALUES ('fixture.kual', 'command', 'existing-kual');
+                INSERT INTO mimetypes VALUES ('application/x-kindlet');
+                INSERT INTO interfaces VALUES ('application');
+                INSERT INTO associations VALUES ('application/x-kindlet', 'application', 'fixture.kual', 1);
+            """)
+            connection.execute("INSERT INTO handlerIds VALUES (?)", (APP_ID,))
+            connection.executemany(
+                "INSERT INTO properties VALUES (?,?,?)",
+                [(APP_ID, "command", "/usr/bin/mesquite -l " + APP_ID + " -c /mnt/us/waf/"),
+                 (APP_ID, "unloadPolicy", None),
+                 (APP_ID, "custom", "retained")],
+            )
+        before = self.db.read_bytes()
+        self.env["MOCK_FRAMEWORK_UNAVAILABLE"] = "yes"
+        self.run_script("launch.sh", "normal")
+        self.ready()
+        self.assertEqual(self.db.read_bytes(), before)
+        self.assertFalse(self.waf.exists())
+
+        (self.root / "gtk-compatible.request").touch()
+        self.wait_for(lambda: self.events().count("input enable") == 2)
+        with sqlite3.connect(self.db) as connection:
+            own = dict(connection.execute(
+                "SELECT name, value FROM properties WHERE handlerId=?", (APP_ID,)
+            ))
+            self.assertEqual(own["command"], str(self.mocks / "mesquite") +
+                             " -l " + APP_ID + " -c file://" + str(self.waf) + "/")
+            self.assertEqual(own["unloadPolicy"], "unloadOnPause")
+            self.assertEqual(own["custom"], "retained")
+            self.assertEqual(connection.execute(
+                "SELECT * FROM properties WHERE handlerId='fixture.kual'").fetchall(),
+                [("fixture.kual", "command", "existing-kual")])
+            self.assertEqual(connection.execute("SELECT * FROM mimetypes").fetchall(),
+                             [("application/x-kindlet",)])
+            self.assertEqual(connection.execute("SELECT * FROM interfaces").fetchall(),
+                             [("application",)])
+            self.assertEqual(connection.execute("SELECT * FROM associations").fetchall(),
+                             [("application/x-kindlet", "application", "fixture.kual", 1)])
+        self.run_script("exit.sh")
+        self.completed()
+
     def test_mesquite_registry_process_and_uninstall_marker(self):
         self.env["MOCK_GTK"] = "no"
         self.run_script("launch.sh", "normal")
@@ -429,7 +577,7 @@ class LauncherTests(unittest.TestCase):
                 "SELECT name,value FROM properties WHERE handlerId=?", (APP_ID,)
             ))
         self.assertIn("-l " + APP_ID, properties["command"])
-        self.assertIn("-c " + str(self.waf) + "/", properties["command"])
+        self.assertIn("-c file://" + str(self.waf) + "/", properties["command"])
         self.assertNotIn(str(self.app) + "/", properties["command"])
         self.assertEqual(properties["whisper-touch"], "supported")
         cookie = self.waf / "privateCookies"

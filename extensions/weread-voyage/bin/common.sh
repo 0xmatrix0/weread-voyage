@@ -29,6 +29,7 @@ fi
 START_TIMEOUT=${WEREAD_START_TIMEOUT:-30}
 POLL_SECONDS=${WEREAD_POLL_SECONDS:-1}
 SESSION_START_TIMEOUT=${WEREAD_SESSION_START_TIMEOUT:-120}
+FRAMEWORK_TIMEOUT=${WEREAD_FRAMEWORK_TIMEOUT:-20}
 
 umask 077
 
@@ -156,8 +157,13 @@ publish_launch_status() {
     [ -d "$APP_DIR" ] || return 0
     {
         for field in launch_mode backend requested_input input_mode launch_phase fallback \
-                pagepress_preference_at_ready gtk_probe_status gtk_exit_status launch_result; do
-            value=$(read_record "$STATE_DIR/$field")
+                pagepress_preference_at_ready gtk_probe_status gtk_exit_status gtk_start_stage \
+                mesquite_status mesquite_start_status mesquite_framework_ready launch_result; do
+            case "$field" in
+                gtk_start_stage) value=$(read_record "$STATE_DIR/host.ready.stage") ;;
+                *) value=$(read_record "$STATE_DIR/$field") ;;
+            esac
+            case "$value" in *[!a-zA-Z0-9_-]*) value=unavailable ;; esac
             printf '%s=%s\n' "$field" "${value:-none}"
         done
         if [ -f "$STATE_DIR/usb_exit_requested" ]; then
@@ -173,14 +179,18 @@ launch_phase() {
     publish_launch_status
 }
 
-# Do not accept socket/DB errors or ambiguous strings as a GUI state.
-gui_state() {
-    gui_status=$(bounded_read status lab126_gui 2>/dev/null)
-    case "$gui_status" in
-        'lab126_gui start/running'*) printf '%s\n' running ;;
-        'lab126_gui stop/waiting'*) printf '%s\n' stopped ;;
+# Do not accept socket/DB errors or ambiguous strings as a job state.
+job_state() {
+    job_status=$(bounded_read status "$1" 2>/dev/null)
+    case "$job_status" in
+        "$1 start/running"*) printf '%s\n' running ;;
+        "$1 stop/waiting"*) printf '%s\n' stopped ;;
         *) return 1 ;;
     esac
+}
+
+gui_state() {
+    job_state lab126_gui
 }
 
 wait_gui() {
@@ -191,6 +201,20 @@ wait_gui() {
         gui_limit=$((gui_limit - 1))
     done
     return 1
+}
+
+# Stock libappmgr's has_framework_started checks this exact KAF property.
+# The parent Upstart job can be running before the native framework is ready.
+wait_framework_ready() {
+    framework_deadline=$(($(date +%s) + FRAMEWORK_TIMEOUT))
+    while :; do
+        if [ "$(gui_state)" = running ] &&
+                [ "$(bounded_read lipc-get-prop -i com.lab126.kaf frameworkStarted 2>/dev/null)" = 1 ]; then
+            return 0
+        fi
+        [ "$(date +%s)" -lt "$framework_deadline" ] || return 1
+        sleep "$POLL_SECONDS"
+    done
 }
 
 # Give the child permission to exec only after its exact process identity
@@ -278,6 +302,7 @@ restore_gui() {
 }
 
 send_home() {
+    [ "$(active_app)" != "$HOME_APP" ] || return 0
     if [ -d "$STATE_DIR" ]; then
         run_bounded 5 lipc-set-prop "$MGR" start "app://$HOME_APP" >/dev/null 2>&1
     else
@@ -305,7 +330,24 @@ waf_directory_valid() {
     [ "$waf_physical" = "$waf_parent_real/$APP_ID" ]
 }
 
-prepare_waf() {
+stage_waf_assets() {
+    # Keep compatibility resources available even if the USB tree is later
+    # exported, without touching the persistent registry or WAF docroot.
+    [ -d "$APP_DIR/waf" ] && [ ! -L "$APP_DIR/waf" ] || return 1
+    waf_stage="$STATE_DIR/waf-assets"
+    mkdir -p "$waf_stage" || return 1
+    for waf_file in $WAF_FILES; do
+        if [ "$waf_file" = runtime-config.js ]; then
+            printf "window.WereadVoyageConfig = { pagePressMode: 'native' };\n" > "$waf_stage/$waf_file" || return 1
+        else
+            [ -f "$APP_DIR/waf/$waf_file" ] && [ ! -L "$APP_DIR/waf/$waf_file" ] || return 1
+            cp "$APP_DIR/waf/$waf_file" "$waf_stage/$waf_file" || return 1
+        fi
+        chmod 644 "$waf_stage/$waf_file" || return 1
+    done
+}
+
+install_waf_assets() {
     case "$WAF_DIR" in "$WAF_PARENT/$APP_ID") ;; *) return 1 ;; esac
     case "$WAF_PARENT" in /*/weread-voyage-ui) ;; *) return 1 ;; esac
     [ ! -L "$WAF_PARENT" ] && [ ! -L "$WAF_DIR" ] || return 1
@@ -319,25 +361,13 @@ prepare_waf() {
     fi
     waf_directory_valid || return 1
 
-    # Prepare all resources in private session storage first. Resource
-    # updates then replace each known file atomically, leaving every other
-    # Mesquite-generated file (including any Cookie state) untouched.
-    [ -d "$APP_DIR/waf" ] && [ ! -L "$APP_DIR/waf" ] || return 1
     waf_stage="$STATE_DIR/waf-assets"
-    mkdir -p "$waf_stage" || return 1
-    for waf_file in $WAF_FILES; do
-        if [ "$waf_file" = runtime-config.js ]; then
-            printf "window.WereadVoyageConfig = { pagePressMode: 'native' };\n" > "$waf_stage/$waf_file" || return 1
-        else
-            [ -f "$APP_DIR/waf/$waf_file" ] && [ ! -L "$APP_DIR/waf/$waf_file" ] || return 1
-            cp "$APP_DIR/waf/$waf_file" "$waf_stage/$waf_file" || return 1
-        fi
-        chmod 644 "$waf_stage/$waf_file" || return 1
-    done
+    [ -d "$waf_stage" ] || return 1
     (
         CDPATH='' cd "$WAF_DIR" || exit 1
         [ "$(pwd -P)" = "$waf_physical" ] || exit 1
         for waf_file in $WAF_FILES; do
+            [ -f "$waf_stage/$waf_file" ] && [ ! -L "$waf_stage/$waf_file" ] || exit 1
             [ ! -L "$waf_file" ] || exit 1
             if [ -e "$waf_file" ] && [ ! -f "$waf_file" ]; then exit 1; fi
             # Reserved temp names can be retried after interruption.
@@ -379,30 +409,31 @@ remove_waf() {
     rmdir "$WAF_PARENT" 2>/dev/null || :
 }
 
-# SQL values are fixed except the verified runtime WAF directory.
+# The stock handler and property primary keys make this narrow migration
+# safe and repeatable. Only the compatibility path calls it; never repair
+# or rewrite other rows of the shared app registry.
 register_app() {
+    REGISTRATION_STATUS=registry-unavailable
     case "$WAF_DIR:$MESQUITE" in *[!a-zA-Z0-9_./:-]*) return 1 ;; esac
     [ -f "$APPREG" ] || return 1
     waf_directory_valid || return 1
     [ -f "$WAF_DIR/config.xml" ] && [ ! -L "$WAF_DIR/config.xml" ] || return 1
+    REGISTRATION_STATUS=registry-write-failed
     sqlite3 "$APPREG" >/dev/null <<SQL
 .bail on
 .timeout 5000
 BEGIN IMMEDIATE;
-INSERT INTO handlerIds(handlerId)
-  SELECT '$APP_ID' WHERE NOT EXISTS (
-    SELECT 1 FROM handlerIds WHERE handlerId = '$APP_ID'
-  );
-DELETE FROM properties WHERE handlerId = '$APP_ID'
-  AND name IN ('command', 'unloadPolicy', 'whisper-touch');
-INSERT INTO properties(handlerId, name, value)
-  VALUES ('$APP_ID', 'command', '$MESQUITE -l $APP_ID -c $WAF_DIR/');
-INSERT INTO properties(handlerId, name, value)
+INSERT OR IGNORE INTO handlerIds(handlerId) VALUES ('$APP_ID');
+INSERT OR REPLACE INTO properties(handlerId, name, value)
+  VALUES ('$APP_ID', 'command', '$MESQUITE -l $APP_ID -c file://$WAF_DIR/');
+INSERT OR REPLACE INTO properties(handlerId, name, value)
   VALUES ('$APP_ID', 'unloadPolicy', 'unloadOnPause');
-INSERT INTO properties(handlerId, name, value)
+INSERT OR REPLACE INTO properties(handlerId, name, value)
   VALUES ('$APP_ID', 'whisper-touch', 'supported');
 COMMIT;
 SQL
+    [ "$?" -eq 0 ] || return 1
+    REGISTRATION_STATUS=registered
 }
 
 unregister_app() {
@@ -557,10 +588,12 @@ stop_reader() {
     fi
     rm -f "$STATE_DIR/operation"
     if [ "$backend" = mesquite ]; then
-        run_bounded 5 lipc-set-prop "$MGR" stop "$APP_ID" >/dev/null 2>&1 || :
         if ! record_alive "$STATE_DIR/reader"; then
             leftover_pid=$(find_mesquite) &&
                 record_identity "$leftover_pid" "$STATE_DIR/reader"
+        fi
+        if record_alive "$STATE_DIR/reader" || [ -f "$STATE_DIR/mesquite_launch_attempted" ]; then
+            run_bounded 5 lipc-set-prop "$MGR" stop "$APP_ID" >/dev/null 2>&1 || :
         fi
     elif [ "$backend" = gtk ]; then
         if ! record_alive "$STATE_DIR/reader"; then
@@ -585,21 +618,22 @@ stop_reader() {
     ! record_alive "$STATE_DIR/reader"
 }
 
+restore_pagepress() {
+    if [ -f "$STATE_DIR/pagepress.sh" ]; then
+        run_input "$STATE_DIR/pagepress.sh" restore
+    elif [ -d "$STATE_DIR/pagepress-fsr" ]; then
+        [ -f "$PAGEPRESS" ] && run_input "$PAGEPRESS" restore
+    else
+        return 0
+    fi
+}
+
 # Cleanup is idempotent so a separate watchdog can repeat interrupted work.
 cleanup() {
     rc=0
     log "cleanup begin"
     stop_reader || { log "reader stop failed"; rc=1; }
-    if [ -f "$STATE_DIR/pagepress.sh" ]; then
-        run_input "$STATE_DIR/pagepress.sh" restore ||
-            { log "input restore failed"; rc=1; }
-    elif [ -d "$STATE_DIR/pagepress-fsr" ]; then
-        if [ ! -f "$PAGEPRESS" ] ||
-                ! run_input "$PAGEPRESS" restore; then
-            log "input restore helper unavailable or failed"
-            rc=1
-        fi
-    fi
+    restore_pagepress || { log "input restore failed"; rc=1; }
     restore_gui || rc=1
     # The restored GUI may still be bringing its native LIPC service up.
     home_limit=5

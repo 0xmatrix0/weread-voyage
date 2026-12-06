@@ -101,6 +101,7 @@ enable_pagepress() {
 }
 
 start_gtk() {
+    rm -f "$STATE_DIR/host.ready" "$STATE_DIR/host.ready.stage"
     launch_phase gtk-probe
     if [ ! -x "$HOST" ]; then
         write_state fallback gtk-host-unavailable
@@ -120,7 +121,6 @@ start_gtk() {
         publish_launch_status
         return 1
     fi
-    rm -f "$STATE_DIR/host.ready"
     write_state backend gtk || return 1
     write_state input_mode "$INPUT_MODE" || return 1
     launch_phase gtk-starting
@@ -150,8 +150,13 @@ start_gtk() {
     done
     if ! record_alive "$STATE_DIR/reader"; then
         wait "$host_pid"
-        write_state gtk_exit_status "$?"
-        write_state fallback gtk-start-exited
+        host_status=$?
+        write_state gtk_exit_status "$host_status"
+        if [ "$host_status" -eq 75 ]; then
+            write_state fallback user-requested-compatibility
+        else
+            write_state fallback gtk-start-exited
+        fi
     else
         write_state fallback gtk-start-timeout
     fi
@@ -164,18 +169,68 @@ start_mesquite() {
     stop_requested && return 1
     write_state backend mesquite || return 1
     write_state input_mode native || return 1
+
+    # Mesquite is a native framework application. If no-framework stopped
+    # the GUI, restore the FSR state and framework before requesting it.
+    # Never start a framework that was already stopped by another owner.
+    launch_phase mesquite-framework
+    if [ -f "$STATE_DIR/gui_restore" ]; then
+        if ! restore_pagepress; then
+            write_state mesquite_status input-restore-failed
+            restore_gui || :
+            return 1
+        fi
+        if ! restore_gui; then
+            write_state mesquite_status framework-restore-failed
+            return 1
+        fi
+        launch_phase mesquite-framework-wait
+        if wait_framework_ready; then
+            write_state mesquite_framework_ready confirmed
+        else
+            # A bounded wait prevents an early launch during normal startup;
+            # if the readiness property is unavailable, let appmgr decide.
+            write_state mesquite_framework_ready unconfirmed
+            log "framework readiness unconfirmed"
+        fi
+    fi
+    # Normal mode already has the framework; leave its availability check
+    # to the native app manager.
+    if [ "$mode" = no-framework ] && [ "$(gui_state)" != running ]; then
+        write_state mesquite_status framework-unavailable
+        return 1
+    fi
+    stop_requested && return 1
+
+    launch_phase mesquite-preparing
+    if [ ! -f "$STATE_DIR/waf_prepared" ] || ! install_waf_assets; then
+        write_state mesquite_status waf-preparation-failed
+        return 1
+    fi
     launch_phase mesquite-registering
-    [ -f "$STATE_DIR/waf_prepared" ] || return 1
-    register_app || { log "app registration failed"; return 1; }
+    if ! register_app; then
+        write_state mesquite_status "${REGISTRATION_STATUS:-registry-write-failed}"
+        log "app registration failed"
+        return 1
+    fi
+    write_state mesquite_status registered
     stop_requested && return 1
     launch_phase mesquite-starting
-    run_bounded 8 lipc-set-prop "$MGR" start "app://$APP_ID" >/dev/null 2>&1 || return 1
+    : > "$STATE_DIR/mesquite_launch_attempted" || return 1
+    run_bounded 8 lipc-set-prop "$MGR" start "app://$APP_ID" >/dev/null 2>&1
+    mesquite_start_status=$?
+    write_state mesquite_start_status "$mesquite_start_status"
+    if [ "$mesquite_start_status" -ne 0 ]; then
+        write_state mesquite_status start-rejected
+        return 1
+    fi
     remaining=$START_TIMEOUT
     while [ "$remaining" -gt 0 ]; do
         stop_requested && return 1
         if reader_pid=$(find_mesquite); then
             record_identity "$reader_pid" "$STATE_DIR/reader" || return 1
             if [ "$(active_app)" = "$APP_ID" ]; then
+                write_state mesquite_status ready
                 log "mesquite active"
                 return 0
             fi
@@ -183,6 +238,7 @@ start_mesquite() {
         sleep "$POLL_SECONDS"
         remaining=$((remaining - 1))
     done
+    write_state mesquite_status startup-timeout
     log "mesquite startup timed out"
     return 1
 }
@@ -215,14 +271,12 @@ if reader_pid=$(find_mesquite); then
     rm -f "$STATE_DIR/backend" "$STATE_DIR/reader"
 fi
 
-# Prepare the compatibility app before either launch path, without storing
-# anything private in its public document root. GTK can still run if this
-# optional WAF preparation or registration fails.
-if prepare_waf; then
+# Stage compatibility assets in RAM only. Ordinary GTK launches must not
+# write the shared app registry or public compatibility document root.
+if stage_waf_assets; then
     : > "$STATE_DIR/waf_prepared"
-    register_app || log "fallback registration unavailable"
 else
-    log "fallback WAF preparation failed"
+    log "fallback WAF staging failed"
 fi
 
 if [ "$mode" = no-framework ]; then
@@ -245,6 +299,10 @@ if start_gtk; then
     log "backend gtk"
 else
     stop_reader keep-power || finish 1
+    if [ -n "${host_pid:-}" ] && [ ! -f "$STATE_DIR/gtk_exit_status" ]; then
+        wait "$host_pid"
+        write_state gtk_exit_status "$?"
+    fi
     rm -f "$STATE_DIR/reader" "$STATE_DIR/backend" "$STATE_DIR/host.ready"
     stop_requested && finish 0
     if ! start_mesquite; then
@@ -316,6 +374,8 @@ if [ "$(read_record "$STATE_DIR/backend")" = gtk ]; then
         write_state pagepress_preference_at_ready "${preference_at_ready:-unknown}"
         launch_phase ready
         monitor_reader
+    elif [ "$host_status" -ne 0 ] && ! stop_requested; then
+        finish 1
     fi
 fi
 log "reader exited"

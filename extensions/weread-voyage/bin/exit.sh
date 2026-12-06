@@ -42,6 +42,10 @@ if [ ! -d "$STATE_DIR" ]; then
 fi
 
 if cleanup; then
+    if [ -f "$STATE_DIR/launch_mode" ]; then
+        write_state launch_result recovered
+        publish_launch_status
+    fi
     discard_session_runtime
     rm -rf "$STATE_DIR" && exit 0
 fi
