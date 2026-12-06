@@ -135,7 +135,9 @@ static bool brightness_sensitive[2];
 static char brightness_markup[128];
 static char battery_markup[96];
 static bool battery_visible;
-static int battery_x, battery_y;
+static int battery_x, battery_y, battery_moves;
+static Requisition menu_requisition = {1080, MENU_HEIGHT};
+static Requisition battery_requisition = {172, 49};
 static int brightness_draws;
 static int brightness_slider_width = 1080;
 static int forwarded_types[16], forwarded_count;
@@ -291,6 +293,15 @@ static void widget_allocation(Widget *widget, Allocation *allocation)
     allocation->width = brightness_slider_width;
     allocation->height = BRIGHTNESS_TRACK_HEIGHT;
 }
+static void widget_requisition(Widget *widget, Requisition *requisition)
+{
+    if (widget == &test_widgets[6]) {
+        *requisition = menu_requisition;
+    } else {
+        assert(widget == &test_widgets[22]);
+        *requisition = battery_requisition;
+    }
+}
 static void set_window_title(Widget *widget, const char *title)
 {
     (void)widget;
@@ -369,6 +380,7 @@ static void layout_move(Widget *layout, Widget *widget, int x, int y)
     if (widget == &test_widgets[22]) {
         battery_x = x;
         battery_y = y;
+        ++battery_moves;
     }
 }
 static void reader_set_above(Widget *widget, Bool above)
@@ -455,6 +467,7 @@ static void configure_stubs(void)
     api.gtk_widget_queue_draw = queue_draw;
     api.gtk_label_set_markup = label_markup;
     api.gtk_widget_get_allocation = widget_allocation;
+    api.gtk_widget_size_request = widget_requisition;
     api.gtk_window_set_title = set_window_title;
     api.gtk_widget_get_window = widget_window;
     api.gdk_window_raise = raise_window;
@@ -768,12 +781,27 @@ static void test_battery_menu(void)
     battery_percent = 67;
     battery_reads = 0;
     battery_visible = false;
+    menu_requisition = (Requisition){1080, 82};
+    battery_requisition = (Requisition){172, 49};
+    battery_moves = 0;
 
     update_native_entry(&app);
     assert(!battery_visible && battery_reads == 0);
     show_menu(&app);
     assert(app.menu_open && battery_visible && battery_reads == 1);
     assert(strstr(battery_markup, "电量 67%"));
+    assert(battery_moves == 1 && battery_x == 1080 - 172 && battery_y == 82);
+    assert(app.battery_badge_bounds.width == 172 && app.battery_badge_bounds.height == 49);
+    /* The final GTK allocation can grow beyond its initial requisition. */
+    Allocation menu_allocation = {0, 0, 1080, 90};
+    Allocation badge_allocation = {battery_x, battery_y, 180, 52};
+    on_menu_size(app.menu, &menu_allocation, &app);
+    on_battery_badge_size(app.battery_badge, &badge_allocation, &app);
+    assert(battery_moves == 3 && battery_x == 1080 - 180 && battery_y == 90);
+    assert(app.battery_badge_bounds.width == 180 && app.battery_badge_bounds.height == 52);
+    on_menu_size(app.menu, &menu_allocation, &app);
+    on_battery_badge_size(app.battery_badge, &badge_allocation, &app);
+    assert(battery_moves == 3);
     show_menu(&app);
     assert(battery_reads == 1);
     hide_menu(&app);
@@ -784,8 +812,17 @@ static void test_battery_menu(void)
     assert(battery_reads == 2 && strstr(battery_markup, "电量 0%"));
     hide_menu(&app);
     battery_percent = 100;
+    battery_requisition.width = 194;
     show_menu(&app);
     assert(battery_reads == 3 && strstr(battery_markup, "电量 100%"));
+    assert(battery_x == 1080 - 194 && battery_y == 82);
+    size_count = 0;
+    size_reader_layout(&app, 800, 1003);
+    assert(size_count == 4);
+    assert(sized_widgets[0] == app.reader_area && sized_widths[0] == 800 && sized_heights[0] == 1003);
+    assert(sized_widgets[2] == app.menu && sized_heights[2] == MENU_HEIGHT);
+    assert(sized_widgets[3] == app.handle_box);
+    assert(battery_x == 800 - 194 && battery_y == 82);
     hide_menu(&app);
 
     battery_percent = 101; /* Reject even if a backend reports success. */
@@ -800,16 +837,16 @@ static void test_battery_menu(void)
     assert(on_reader_area_release(app.battery_badge, NULL, &app));
     assert(!app.menu_open && !battery_visible);
 
+    int previous_moves = battery_moves;
+    on_menu_size(app.menu, &menu_allocation, &app);
+    on_battery_badge_size(app.battery_badge, &badge_allocation, &app);
     size_count = 0;
-    size_reader_layout(&app, 800, 1003);
-    assert(size_count == 5);
-    assert(sized_widgets[0] == app.reader_area && sized_heights[0] == 1003);
-    assert(sized_widgets[2] == app.menu && sized_heights[2] == MENU_HEIGHT);
-    assert(sized_widgets[3] == app.battery_badge &&
-           sized_widths[3] == BATTERY_BADGE_WIDTH && sized_heights[3] == BATTERY_BADGE_HEIGHT);
-    assert(battery_x == 800 - BATTERY_BADGE_WIDTH && battery_y == MENU_HEIGHT);
+    size_reader_layout(&app, 810, 1003);
+    assert(battery_moves == previous_moves && size_count == 4);
     battery_available = true;
     battery_percent = 67;
+    menu_requisition = (Requisition){1080, MENU_HEIGHT};
+    battery_requisition = (Requisition){172, 49};
 }
 
 static void test_native_menu(void)
@@ -1031,9 +1068,11 @@ static void test_brightness_panel(void)
     on_brightness_action(app.brightness_plus, &app);
     assert(app.brightness_pending);
     unsigned stale_token = app.brightness_latest_token;
+    battery_requisition.width = 190;
     on_brightness_action(app.brightness_back, &app);
-    assert(app.menu_open && !app.brightness_open && shown_widget == app.menu && reader_above);
-    assert(battery_visible);
+    assert(app.menu_open && !app.brightness_open && shown_widget == app.battery_badge && reader_above);
+    assert(battery_visible && battery_x == 1080 - 190);
+    battery_requisition.width = 172;
     assert(light_cancels == 1);
     draws = brightness_draws;
     fake_frontlight.result = (FrontlightAsyncResult){stale_token, FRONTLIGHT_OK, 19};
@@ -1048,7 +1087,7 @@ static void test_brightness_panel(void)
     assert(on_reader_area_release(app.reader_area, NULL, &app));
     assert(!app.menu_open && !app.brightness_open);
     show_menu(&app);
-    assert(app.menu_open && !app.brightness_open && shown_widget == app.menu);
+    assert(app.menu_open && !app.brightness_open && shown_widget == app.battery_badge);
 
     light_level = FRONTLIGHT_MIN_LEVEL;
     on_menu_action(app.menu_brightness, &app);

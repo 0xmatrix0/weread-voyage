@@ -34,8 +34,8 @@
 #define APP_TITLE_WT_OFF APP_TITLE "_WT:false_WTPB:false_WTNB:false"
 #define APP_TITLE_WT_ON APP_TITLE "_WT:true_WTPB:true_WTNB:true"
 #define MENU_HEIGHT 64
-#define BATTERY_BADGE_WIDTH 132
-#define BATTERY_BADGE_HEIGHT 32
+#define BATTERY_BADGE_PAD_X 8
+#define BATTERY_BADGE_PAD_Y 4
 #define BRIGHTNESS_HEADER_HEIGHT 64
 #define BRIGHTNESS_TRACK_HEIGHT 80
 #define BRIGHTNESS_STEP_HEIGHT 72
@@ -90,6 +90,9 @@ typedef struct {
     int x, y, width, height;
 } Allocation;
 typedef struct {
+    int width, height;
+} Requisition;
+typedef struct {
     uint32_t pixel;
     uint16_t red, green, blue;
 } GdkColor;
@@ -126,10 +129,12 @@ enum {
     F(Widget *, gtk_label_new, (const char *)) \
     F(void, gtk_label_set_line_wrap, (Widget *, Bool)) \
     F(void, gtk_label_set_markup, (Widget *, const char *)) \
+    F(void, gtk_misc_set_padding, (Widget *, int, int)) \
     F(void, gtk_box_pack_start, (Widget *, Widget *, Bool, Bool, UInt)) \
     F(Widget *, gtk_button_new_with_label, (const char *)) \
     F(void, gtk_button_set_label, (Widget *, const char *)) \
     F(void, gtk_widget_get_allocation, (Widget *, Allocation *)) \
+    F(void, gtk_widget_size_request, (Widget *, Requisition *)) \
     F(Widget *, gtk_drawing_area_new, (void)) \
     F(void, gtk_widget_queue_draw, (Widget *)) \
     F(void *, gdk_gc_new, (void *)) \
@@ -734,6 +739,7 @@ typedef struct {
     UInt hold_timer;
     Event *touch_press;
     int viewport_width, viewport_height;
+    Allocation battery_badge_bounds;
     bool focused;
     bool reader_status_known;
     bool reader_turn_ready;
@@ -1382,18 +1388,55 @@ static void refresh_battery_badge(App *app)
     api.gtk_label_set_markup(app->battery_label, markup);
 }
 
+static void position_battery_badge(App *app, int menu_height, int width, int height)
+{
+    if (!app->battery_badge || !app->menu_open || app->brightness_open ||
+        menu_height <= 0 || width <= 0 || height <= 0) return;
+    int x = app->viewport_width > width ? app->viewport_width - width : 0;
+    Allocation previous = app->battery_badge_bounds;
+    if (previous.x == x && previous.y == menu_height &&
+        previous.width == width && previous.height == height) return;
+    app->battery_badge_bounds = (Allocation){x, menu_height, width, height};
+    if (previous.x != x || previous.y != menu_height)
+        api.gtk_layout_move(app->layout, app->battery_badge, x, menu_height);
+    char message[96];
+    snprintf(message, sizeof(message), "battery badge x=%d y=%d width=%d height=%d",
+             x, menu_height, width, height);
+    log_event(app, message);
+}
+
+static void on_menu_size(Widget *widget, Allocation *allocation, void *data)
+{
+    (void)widget;
+    App *app = data;
+    position_battery_badge(app, allocation->height, app->battery_badge_bounds.width,
+                           app->battery_badge_bounds.height);
+}
+
+static void on_battery_badge_size(Widget *widget, Allocation *allocation, void *data)
+{
+    (void)widget;
+    App *app = data;
+    position_battery_badge(app, app->battery_badge_bounds.y, allocation->width,
+                           allocation->height);
+}
+
 /* The battery badge occupies only the small corner below the button row.
  * It belongs to the menu, so the reader allocation and button widths stay
  * identical and the badge disappears with the menu. */
 static void show_main_menu_widgets(App *app)
 {
+    api.gtk_widget_show_all(app->menu);
+    raise_widget_window(app->menu);
     if (app->battery_badge) {
         refresh_battery_badge(app);
+        Requisition menu, badge;
+        api.gtk_widget_size_request(app->menu, &menu);
+        api.gtk_widget_size_request(app->battery_badge, &badge);
+        position_battery_badge(app, menu.height, badge.width, badge.height);
         api.gtk_widget_show_all(app->battery_badge);
         raise_widget_window(app->battery_badge);
     }
-    api.gtk_widget_show_all(app->menu);
-    raise_widget_window(app->menu);
 }
 
 static void show_menu(App *app)
@@ -2466,11 +2509,8 @@ static void size_reader_layout(App *app, int width, int height)
     api.gtk_widget_set_size_request(app->reader_area, width, height);
     api.gtk_widget_set_size_request(app->hotspot, width, height / 5);
     api.gtk_widget_set_size_request(app->menu, width, MENU_HEIGHT);
-    if (app->battery_badge) {
-        int badge_width = width < BATTERY_BADGE_WIDTH ? width : BATTERY_BADGE_WIDTH;
-        api.gtk_widget_set_size_request(app->battery_badge, badge_width, BATTERY_BADGE_HEIGHT);
-        api.gtk_layout_move(app->layout, app->battery_badge, width - badge_width, MENU_HEIGHT);
-    }
+    position_battery_badge(app, app->battery_badge_bounds.y, app->battery_badge_bounds.width,
+                           app->battery_badge_bounds.height);
     if (app->brightness_panel) {
         int side_width = width / 5;
         api.gtk_widget_set_size_request(app->brightness_panel, width, BRIGHTNESS_PANEL_HEIGHT);
@@ -2535,6 +2575,7 @@ static bool build_window(App *app)
     api.gtk_event_box_set_visible_window(app->menu, 1);
     api.gtk_container_add(app->menu, menu_row);
     api.gtk_layout_put(app->layout, app->menu, 0, 0);
+    CONNECT(app->menu, "size-allocate", on_menu_size, app);
 
     const char *const labels[] = {"收起", "书架", "目录", "隐藏底栏", "亮度", "退出阅读"};
     for (size_t i = 0; i < sizeof(labels) / sizeof(labels[0]); ++i) {
@@ -2554,9 +2595,12 @@ static bool build_window(App *app)
     app->battery_label = api.gtk_label_new("电量未知");
     if (!app->battery_badge || !app->battery_label) return false;
     api.gtk_event_box_set_visible_window(app->battery_badge, 1);
+    api.gtk_misc_set_padding(app->battery_label, BATTERY_BADGE_PAD_X, BATTERY_BADGE_PAD_Y);
     api.gtk_container_add(app->battery_badge, app->battery_label);
+    api.gtk_widget_show(app->battery_label);
     api.gtk_widget_add_events(app->battery_badge, GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK);
     api.gtk_layout_put(app->layout, app->battery_badge, 0, MENU_HEIGHT);
+    CONNECT(app->battery_badge, "size-allocate", on_battery_badge_size, app);
     /* The status chip has no page action. A touch there dismisses the menu
      * just like a touch elsewhere outside the main button row. */
     CONNECT(app->battery_badge, "button-press-event", on_reader_area_press, app);
