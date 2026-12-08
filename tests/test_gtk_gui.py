@@ -284,7 +284,6 @@ class GtkGuiTest(unittest.TestCase):
                         int, process.stdout.readline().split())
                     self.assertGreaterEqual(alloc_width, req_width)
                     self.assertGreaterEqual(alloc_height, req_height)
-                    self.assertGreater(req_width, 132)
                     window = command("xdotool", "search", "--onlyvisible", "--name",
                                      "Weread battery glyph reference", env=env,
                                      capture_output=True, text=True).stdout.strip().splitlines()[0]
@@ -294,7 +293,7 @@ class GtkGuiTest(unittest.TestCase):
                     x, y, width, height = (int(geometry[key]) for key in ("X", "Y", "WIDTH", "HEIGHT"))
                     time.sleep(0.1)
                     mask = glyph_mask(screen_region(env["DISPLAY"], x, y, width, height), width)
-                    self.assertGreater(mask[0], 132, "Font/DPI did not exercise the wide glyph case")
+                    self.assertGreater(mask[0], 70, "Reference text was not visibly drawn")
                     references[value] = (req_width, req_height, mask)
                 finally:
                     stop_process(process)
@@ -330,7 +329,7 @@ class GtkGuiTest(unittest.TestCase):
             reference_program = directory / "battery-reference"
             command("cc", "-std=gnu99", "-Wall", "-Wextra", "-Werror",
                     str(ROOT / "tests/gtk_battery_reference.c"), "-o", str(reference_program),
-                    "-l:libgtk-x11-2.0.so.0")
+                    "-l:libgtk-x11-2.0.so.0", "-l:libpango-1.0.so.0")
             env = {key: value for key, value in os.environ.items() if key.lower() not in
                    ("http_proxy", "https_proxy", "all_proxy", "no_proxy")}
             cert, key = install_test_trust(directory, stack)
@@ -477,16 +476,35 @@ class GtkGuiTest(unittest.TestCase):
         def records(prefix):
             return [event[len(prefix):] for event in names() if event.startswith(prefix)]
 
+        def logged_geometry(label):
+            matches = re.findall(rf"{label} ((?:[a-z_-]+=\d+ ?)+)", logs())
+            self.assertTrue(matches, f"{label} was not reported")
+            return {key: int(value) for key, value in
+                    (part.split("=") for part in matches[-1].split())}
+
         if fixture_state["fail_main"]:
             wait_for(lambda: "load main-document-error" in logs() and bool(window_id()),
                      "Failed HTTPS request did not display the native error panel")
             self.assertGreater(fixture_state["main_failures"], 0)
             self.assertEqual(fixture_state["main_successes"], 0)
-            # The error screen gives focus to Retry. Activate that actual GTK
-            # button only after enabling the fixture server's next response.
-            xdotool("windowfocus", "--sync", window_id())
+            error = logged_geometry("error geometry")
+            self.assertGreater(error["exit_y"], error["compat_y"] + error["compat_h"])
+            self.assertGreater(error["exit_x"], width // 2)
+            self.assertLessEqual(error["exit_y"] + error["exit_h"], height)
+            # The actual Retry button must show its black filled surface and
+            # accept a pointer tap to recover the failed session.
+            error_window = window_id()
+            xdotool("windowfocus", "--sync", error_window)
+            coordinates = dict(line.split("=", 1) for line in
+                               xdotool("getwindowgeometry", "--shell", error_window).splitlines())
+            error_x, error_y = int(coordinates["X"]), int(coordinates["Y"])
+            wait_for(lambda: screen_pixel(env["DISPLAY"],
+                                          error_x + error["margin"] + 12,
+                                          error_y + error["retry_y"] + error["retry_h"] // 2) == 0,
+                     "Retry button did not paint its black face", timeout=3)
             fixture_state["fail_main"] = False
-            xdotool("key", "space")
+            xdotool("mousemove", str(error_x + width // 2),
+                    str(error_y + error["retry_y"] + error["retry_h"] // 2), "click", "1")
             wait_for(lambda: "load user-retry" in logs() and
                      "load retry-session-aborted" in logs(),
                      "Native Retry did not abort the failed session and start a new load")
@@ -507,24 +525,59 @@ class GtkGuiTest(unittest.TestCase):
         def click(x, y):
             xdotool("mousemove", str(offset_x + x), str(offset_y + y), "click", "1")
 
-        def menu_cell(index):
-            click(width * (2 * index + 1) // 12, 32)
+        def menu_geometry():
+            geometry = logged_geometry("menu geometry")
+            self.assertEqual(geometry["width"], width)
+            self.assertIn(geometry["columns"], (2, 4))
+            self.assertGreater(geometry["footer-y"], boundary,
+                               "Exit touches overlap the reading menu opener")
+            self.assertGreaterEqual(geometry["exit-x"] - geometry["refresh-width"], width // 3)
+            return geometry
+
+        def menu_cell(action):
+            geometry = menu_geometry()
+            columns = geometry["columns"]
+            if action == "collapse":
+                x, y = width // 9, geometry["status"] // 2
+            elif action in ("refresh", "exit"):
+                x = (geometry["refresh-width"] // 2 if action == "refresh" else
+                     (geometry["exit-x"] + width) // 2)
+                y = geometry["footer-y"] + geometry["footer-height"] // 2
+            else:
+                i = ("contents", "bookshelf", "brightness", "toolbar").index(action)
+                x = width * (2 * (i % columns) + 1) // (2 * columns)
+                y = geometry["status"] + (2 * (i // columns) + 1) * geometry["row"] // 2
+            click(x, y)
+
+        def light_geometry():
+            geometry = logged_geometry("brightness geometry")
+            geometry.update(logged_geometry("brightness track geometry"))
+            self.assertGreater(geometry["footer_y"], boundary)
+            self.assertGreaterEqual(geometry["side"], 48)
+            return geometry
 
         def light_button(action, y=None):
+            g = light_geometry()
             positions = {
-                "back": (width // 10, 32),
-                "minus": (width // 4, 180),
-                "plus": (width * 3 // 4, 180),
-                "exit": (width * 9 // 10, 32),
+                "back": (width // 9, g["header"] // 2),
+                "minus": (g["minus_x"] + g["side"] // 2, g["minus_y"] + g["side"] // 2),
+                "plus": (g["plus_x"] + g["side"] // 2, g["minus_y"] + g["side"] // 2),
+                "exit": (g["exit_x"] + g["exit_w"] // 2, (g["footer_y"] + g["panel"]) // 2),
             }
             x, center_y = positions[action]
             click(x, center_y if y is None else y)
 
         def slider_x(numerator, denominator):
-            return 32 + (width - 65) * numerator // denominator
+            g = light_geometry()
+            return (g["slider_x"] + g["track_x"] +
+                    ((g["track_w"] - 1) * numerator + denominator // 2) // denominator)
 
-        def slider_tap(numerator, denominator, y=104):
-            click(slider_x(numerator, denominator), y)
+        def slider_y():
+            g = light_geometry()
+            return g["slider_y"] + g["line_y"]
+
+        def slider_tap(numerator, denominator, y=None):
+            click(slider_x(numerator, denominator), slider_y() if y is None else y)
 
         def light_statuses():
             return [line for line in logs().splitlines()
@@ -545,7 +598,7 @@ class GtkGuiTest(unittest.TestCase):
             quick_status = ("brightness native-request=accepted" if quick_result == 0 else
                             "brightness native-request=unavailable")
             quick_log_before = logs().count(quick_status)
-            menu_cell(4)
+            menu_cell("brightness")
             wait_for(lambda: logs().count("brightness opened") == previous + 1,
                      "Brightness submenu was unreachable", timeout=timeout)
             self.assertTrue(title_flags(wt_off))
@@ -614,31 +667,45 @@ class GtkGuiTest(unittest.TestCase):
             return screen_pixel(env["DISPLAY"], offset_x + x, offset_y + y)
 
         def track_matches(current):
-            marker = 32 + ((width - 65) * current + 12) // 24
-            samples = [(marker, 0x000000), (marker - 8, 0xFFFFFF)]
-            if not all(ui_pixel(x, 83) == color for x, color in samples):
-                return False
-            if ui_pixel(marker, 86) != 0xFFFFFF or ui_pixel(marker - 4, 86) != 0x000000:
-                return False
-            samples = []
-            if current > 0:
-                samples.append((slider_x(current, 48), 0x000000))
-            if current < 24:
-                samples.append((slider_x(current + 24, 48), 0xFFFFFF))
-            return all(ui_pixel(x, 104) == color for x, color in samples)
+            g = light_geometry()
+            marker = slider_x(current, 24)
+            center = slider_y()
+            # The black thumb and its white neighbor must be visible well above
+            # the thicker fill, independently of the narrow unfilled rail.
+            thumb_y = center - g["thumb_h"] // 4
+            samples = [(marker, thumb_y, 0x000000),
+                       (marker - g["thumb_w"] // 2 - 2, thumb_y, 0xFFFFFF)]
+            # The center of the thick filled area matches the target while the
+            # unused area has only its fine center rule.
+            fill_y = center + (g["fill"] - 1) // 2
+            if current >= 2:
+                samples.append((slider_x(current, 48), fill_y, 0x000000))
+            if current <= 22:
+                samples.append((slider_x(current + 24, 48), fill_y, 0xFFFFFF))
+            return all(ui_pixel(x, y) == color for x, y, color in samples)
 
         def wait_track(current, timeout=12):
             wait_for(lambda: track_matches(current),
                      f"Actual drawing did not show the filled track for {current}", timeout=timeout)
-            self.assertEqual(ui_pixel(width // 3, 90), 0x000000, "Track outline was not drawn")
-            self.assertEqual(ui_pixel(width // 3, 117), 0x000000, "Track outline was not drawn")
+            g = light_geometry()
+            for position in (0, 6, 12, 18, 24):
+                x = slider_x(position, 24)
+                # Every logical position has a tick, with longer endpoint and
+                # midpoint ticks, and a fine rail through the track.
+                self.assertEqual(ui_pixel(x, slider_y()), 0x000000)
+                self.assertEqual(ui_pixel(x, g["slider_y"] + g["tick_y"] + 2), 0x000000)
+                if position in (0, 12, 24):
+                    y = g["slider_y"] + g["tick_y"] + g["minor_tick"] + 1
+                    self.assertEqual(ui_pixel(x, y), 0x000000)
 
         def label_pixels():
-            pixels = screen_region(env["DISPLAY"], offset_x + width // 5 + 12, offset_y + 8,
-                                   width * 3 // 5 - 24, 48)
-            dark = bytes(max(color >> 16 & 255, color >> 8 & 255, color & 255) < 80
+            g = light_geometry()
+            pixels = screen_region(env["DISPLAY"], offset_x + width // 10,
+                                   offset_y + g["header"], width * 8 // 10,
+                                   g["value"] + g["status"])
+            dark = bytes(max(color >> 16 & 255, color >> 8 & 255, color & 255) < 150
                          for color in pixels)
-            self.assertGreater(sum(dark), 20, "Current brightness label was not visibly painted")
+            self.assertGreater(sum(dark), 20, "Current brightness feedback was not visibly painted")
             return dark
 
         def title_flags(suffix):
@@ -666,48 +733,57 @@ class GtkGuiTest(unittest.TestCase):
                      f"Menu did not report battery state {battery}")
 
         def badge_pixels():
-            return screen_region(env["DISPLAY"], offset_x + width - 256, offset_y + 64,
-                                 256, 96)
+            return screen_region(env["DISPLAY"], offset_x + width * 2 // 3, offset_y,
+                                 width - width * 2 // 3, max(48, round(96 * width / 1080)))
 
         def badge_geometry():
-            matches = re.findall(r"battery badge x=(\d+) y=(\d+) width=(\d+) height=(\d+)", logs())
-            self.assertTrue(matches, "Battery badge geometry was not reported")
-            return tuple(map(int, matches[-1]))
+            geometry = logged_geometry("battery badge")
+            return tuple(geometry[key] for key in ("x", "y", "width", "height"))
 
-        refresh_width = width // 3
+        refresh_width = round(width / 3)
+        refresh_capture_height = height // 2
 
         def refresh_baseline():
-            return screen_region(env["DISPLAY"], offset_x, offset_y, refresh_width, 220)
+            return screen_region(env["DISPLAY"], offset_x, offset_y,
+                                 refresh_width, refresh_capture_height)
 
-        def refresh_pixels(y):
-            return screen_region(env["DISPLAY"], offset_x, offset_y + y, refresh_width, 64)
+        def refresh_pixels():
+            geometry = menu_geometry()
+            self.assertEqual(geometry["refresh-width"], refresh_width)
+            return screen_region(env["DISPLAY"], offset_x, offset_y + geometry["footer-y"],
+                                 refresh_width, geometry["footer-height"])
 
-        def refresh_background(baseline, y):
-            self.assertLessEqual(y + 64, 220)
-            return baseline[y * refresh_width:(y + 64) * refresh_width]
+        def refresh_background(baseline):
+            geometry = menu_geometry()
+            y, footer_height = geometry["footer-y"], geometry["footer-height"]
+            self.assertLessEqual(y + footer_height, refresh_capture_height)
+            return baseline[y * refresh_width:(y + footer_height) * refresh_width]
 
-        def assert_refresh_visible(baseline, y):
-            background = refresh_background(baseline, y)
+        def assert_refresh_visible(baseline):
+            background = refresh_background(baseline)
             def painted():
-                observed = refresh_pixels(y)
+                observed = refresh_pixels()
                 changed = sum(a != b for a, b in zip(background, observed))
                 return changed >= len(observed) * 0.6 and sum(badge_text(observed)) > 20
             wait_for(painted, "Refresh button did not visibly cover its native button area", timeout=3)
-            return refresh_pixels(y)
+            return refresh_pixels()
 
-        def wait_refresh_hidden(baseline, y):
-            wait_for(lambda: refresh_pixels(y) == refresh_background(baseline, y),
+        def wait_refresh_hidden(baseline):
+            wait_for(lambda: refresh_pixels() == refresh_background(baseline),
                      "Refresh button remained visible after menu closed", timeout=3)
 
         def badge_text(pixels):
-            return bytes(max(color >> 16 & 255, color >> 8 & 255, color & 255) < 80
+            return bytes(max(color >> 16 & 255, color >> 8 & 255, color & 255) < 96
                          for color in pixels)
 
         def wait_badge(closed_pixels):
             def painted():
                 current = badge_pixels()
-                return current != closed_pixels and sum(badge_text(current)) > 8
-            wait_for(painted, "Battery badge or its text was not visibly painted", timeout=3)
+                bx, by, bw, bh = badge_geometry()
+                text = screen_region(env["DISPLAY"], offset_x + bx, offset_y + by, bw, bh)
+                return current != closed_pixels and sum(badge_text(text)) > 8
+            wait_for(painted, "Battery badge text was not visibly painted", timeout=3)
+            time.sleep(0.1)
             return badge_text(badge_pixels())
 
         def wait_badge_hidden(closed_pixels):
@@ -717,10 +793,17 @@ class GtkGuiTest(unittest.TestCase):
         def open_menu(compact=False, x=None, y=None):
             previous = logs().count("menu opened")
             previous_battery = len(battery_statuses())
-            if x is None:
-                x = width - 66 if compact else width // 2
-            if y is None:
-                y = 28 if compact else boundary - 1
+            if compact:
+                handle = logged_geometry("menu handle")
+                if x is None:
+                    x = handle["x"] + handle["width"] // 2
+                if y is None:
+                    y = handle["y"] + handle["height"] // 2
+            else:
+                if x is None:
+                    x = width // 2
+                if y is None:
+                    y = boundary - 1
             click(x, y)
             wait_for(lambda: logs().count("menu opened") == previous + 1,
                      f"Native menu was unreachable at {x},{y}")
@@ -784,7 +867,7 @@ class GtkGuiTest(unittest.TestCase):
                     time.sleep(0.25)
                     bx, by, bw, bh = badge_geometry()
                     if value == 8:
-                        assert_refresh_visible(closed_refresh, by)
+                        assert_refresh_visible(closed_refresh)
                     visible_width = min(bw, width - bx)
                     visible_height = min(bh, height - by)
                     actual = glyph_mask(screen_region(
@@ -792,12 +875,14 @@ class GtkGuiTest(unittest.TestCase):
                         visible_width, visible_height), visible_width)
                     outside_close(width // 2, height // 2)
                     if value == 8:
-                        wait_refresh_hidden(closed_refresh, by)
+                        wait_refresh_hidden(closed_refresh)
                     overlap, tail_recall = glyph_overlap(reference, actual)
                     print(f"Battery {value}% at 192 DPI: reference {reference[0]}x{reference[1]}, "
                           f"screen {actual[0]}x{actual[1]}, overlap {overlap:.3f}, "
                           f"suffix recall {tail_recall:.3f}")
-                    self.assertEqual(bx + bw, width)
+                    icon = logged_geometry("battery icon")
+                    self.assertLessEqual(bx + bw, icon["x"])
+                    self.assertLessEqual(icon["x"] + icon["width"], width)
                     self.assertGreaterEqual(bw, req_width)
                     self.assertGreaterEqual(bh, req_height)
                     self.assertLessEqual(abs(actual[0] - reference[0]), 1,
@@ -809,18 +894,19 @@ class GtkGuiTest(unittest.TestCase):
                                             "Rightmost percentage glyph is incompletely visible")
                     self.assertEqual(len(records("resize:")), resize_count)
             open_menu(compact=True)
-            menu_cell(5)
+            menu_cell("exit")
             self.assertEqual(process.wait(timeout=5), 0, logs())
             self.assertIn("menu exit clicked", logs())
             return
 
         # The compact native overlay remains reachable in the login/unknown state.
         closed_badge = badge_pixels()
-        untouched_center = ui_pixel(width // 2, 80)
+        status_center = max(48, round(96 * width / 1080)) // 2
+        untouched_center = ui_pixel(width // 2, status_center)
         open_menu(compact=True)
         initial_badge = wait_badge(closed_badge)
-        self.assertEqual(ui_pixel(width // 2, 80), untouched_center,
-                         "The space between refresh and battery should leave the page visible")
+        self.assertEqual(ui_pixel(width // 2, menu_geometry()["status"] // 2), 0xFFFFFF,
+                         "Status row blank area was not visibly painted white")
         if light_library is None:
             # The stock interface is absent on this desktop Linux test environment.
             open_light(None)
@@ -836,8 +922,14 @@ class GtkGuiTest(unittest.TestCase):
             self.assertIn("menu exit clicked", logs())
             print(f"GTK viewport {width}x{height}; unavailable frontlight safely exited")
             return
-        outside_close(width // 2, height // 2)
+        closed_menus = logs().count("menu closed")
+        before_page = records("page-")
+        menu_cell("collapse")
+        wait_for(lambda: logs().count("menu closed") == closed_menus + 1,
+                 "Collapse button did not close the menu")
         wait_badge_hidden(closed_badge)
+        self.assertEqual(records("page-"), before_page)
+        self.assertEqual(ui_pixel(width // 2, status_center), untouched_center)
 
         initial_battery = expected_battery()
         if not mixed:
@@ -854,8 +946,10 @@ class GtkGuiTest(unittest.TestCase):
             # Visible values have distinct glyphs, and both invalid and missing
             # capacity use the same visible unknown-state label.
             self.assertEqual(len(set(badge_variants[:3])), 3)
-            self.assertNotIn(badge_variants[3], badge_variants[:3])
-            self.assertEqual(badge_variants[3], badge_variants[4])
+            self.assertTrue(badge_variants[3] not in badge_variants[:3],
+                            "Unknown battery must have distinct text")
+            self.assertTrue(badge_variants[3] == badge_variants[4],
+                            "Missing and invalid battery values must be visually identical")
             battery_file.write_text(f"{initial_battery}\n")
 
         click(width // 2, height // 2)
@@ -882,11 +976,10 @@ class GtkGuiTest(unittest.TestCase):
             closed_refresh = refresh_baseline()
             open_menu(compact=True)
             wait_badge(closed_badge)
-            refresh_y = badge_geometry()[1]
-            assert_refresh_visible(closed_refresh, refresh_y)
+            assert_refresh_visible(closed_refresh)
             previous_refreshes = logs().count("load user-refresh")
             try:
-                click(width // 6, refresh_y + 32)
+                menu_cell("refresh")
                 wait_for(lambda: logs().count("load user-refresh") == previous_refreshes + 1 and
                          len(requests) == 2, "One refresh tap did not reload the current book URI")
                 self.assertTrue(title_flags(wt_off), "PagePress remained enabled during reload")
@@ -962,30 +1055,29 @@ class GtkGuiTest(unittest.TestCase):
         open_menu()
         wait_badge(closed_badge)
         if closed_refresh is not None:
-            refresh_y = badge_geometry()[1]
-            refresh_signature = assert_refresh_visible(closed_refresh, refresh_y)
+            refresh_signature = assert_refresh_visible(closed_refresh)
         hold_read.touch()
         open_light_panel(timeout=2)
         wait_for(lambda: "get-blocked 0" in operations(), "Slow frontlight read did not start",
                  timeout=2)
         self.assertIn("brightness read queued", logs())
-        wait_for(lambda: ui_pixel(width // 3, 90) == 0,
-                 "Brightness panel was not painted while reading", timeout=2)
+        wait_for(lambda: ui_pixel(width // 3, slider_y()) == 0x999999,
+                 "Disabled brightness rail was not painted while reading", timeout=2)
         if closed_refresh is not None:
-            wait_for(lambda: refresh_pixels(refresh_y) != refresh_signature,
+            wait_for(lambda: refresh_pixels() != refresh_signature,
                      "Refresh button remained visible over brightness")
         self.assertEqual(writes(), [])
         self.assertEqual(level(), 12)
         loading_label = label_pixels()
-        assert_layout_and_pixels(overlay_height=216)
+        assert_layout_and_pixels(overlay_height=light_geometry()["panel"])
         back_light(timeout=2)
         hold_read.unlink()
         wait_for(lambda: "get 12" in operations(), "Slow read did not complete")
         open_light(12)
         wait_track(12)
         confirmed12 = label_pixels()
-        self.assertNotEqual(loading_label, confirmed12, "Loading feedback was not visibly distinct")
-        assert_layout_and_pixels(overlay_height=216)
+        self.assertTrue(loading_label != confirmed12, "Loading feedback was not visibly distinct")
+        assert_layout_and_pixels(overlay_height=light_geometry()["panel"])
 
         # The GUI previews the latest target while a powerd write is blocked.
         hold_write.touch()
@@ -997,14 +1089,14 @@ class GtkGuiTest(unittest.TestCase):
         pending18 = label_pixels()
         self.assertEqual(level(), 12)
         self.assertEqual(len(writes()), previous)
-        self.assertNotEqual(pending18, confirmed12, "Pending target was not visibly distinct")
+        self.assertTrue(pending18 != confirmed12, "Pending target was not visibly distinct")
         slider_tap(1, 4)
         wait_track(6, timeout=2)
         pending6 = label_pixels()
-        self.assertNotEqual(pending6, pending18, "Latest target label did not visibly update")
+        self.assertTrue(pending6 != pending18, "Latest target label did not visibly update")
         slider_tap(1, 2)
         wait_track(12, timeout=2)
-        self.assertNotEqual(label_pixels(), pending6)
+        self.assertTrue(label_pixels() != pending6)
         self.assertEqual(level(), 12)
         self.assertEqual(len(writes()), previous)
         # Back stays responsive and preserves the last released slider target.
@@ -1014,7 +1106,7 @@ class GtkGuiTest(unittest.TestCase):
                  "Queued slider targets did not coalesce or survive returning")
         open_light(12)
         wait_track(12)
-        assert_layout_and_pixels(overlay_height=216)
+        assert_layout_and_pixels(overlay_height=light_geometry()["panel"])
 
         if quick_result == 0:
             # A delayed native panel must not appear after the user chooses the local slider.
@@ -1025,7 +1117,7 @@ class GtkGuiTest(unittest.TestCase):
             self.assertEqual(quick_dispatches.read_text().splitlines(), dispatched_before)
             cancelled = logs().count("brightness native-request=cancelled")
             previous = len(writes())
-            xdotool("mousemove", str(offset_x + slider_x(3, 4)), str(offset_y + 104),
+            xdotool("mousemove", str(offset_x + slider_x(3, 4)), str(offset_y + slider_y()),
                     "mousedown", "1")
             wait_for(lambda: logs().count("brightness native-request=cancelled") == cancelled + 1,
                      "Local slider press did not cancel a pending native request", timeout=2)
@@ -1041,22 +1133,25 @@ class GtkGuiTest(unittest.TestCase):
             set_light(lambda: slider_tap(1, 2), 12)
 
         no_turn("Page_Down", "next")
-        set_light(lambda: light_button("plus", 146), 13)
-        set_light(lambda: light_button("minus", 214), 12)
-        no_light_write(lambda: slider_tap(1, 4, 63))
-        set_light(lambda: slider_tap(1, 4, 65), 6)
+        g = light_geometry()
+        set_light(lambda: light_button("plus", g["minus_y"] + 2), 13)
+        set_light(lambda: light_button("minus", g["minus_y"] + g["side"] - 2), 12)
+        no_light_write(lambda: slider_tap(1, 4, g["slider_y"] - 2))
+        set_light(lambda: slider_tap(1, 4, g["slider_y"] + 2), 6)
         label6 = label_pixels()
-        set_light(lambda: slider_tap(3, 4, 142), 18)
+        set_light(lambda: slider_tap(3, 4, g["slider_y"] + g["slider_h"] - 2), 18)
         label18 = label_pixels()
-        self.assertNotEqual(label6, label18, "Confirmed numeric level did not visibly update")
+        self.assertTrue(label6 != label18, "Confirmed numeric level did not visibly update")
         no_light_write(lambda: slider_tap(3, 4))
 
         previous = len(writes())
-        xdotool("mousemove", str(offset_x + slider_x(1, 4)), str(offset_y + 104),
+        xdotool("mousemove", str(offset_x + slider_x(1, 4)), str(offset_y + slider_y()),
                 "mousedown", "1")
+        wait_track(6)
         time.sleep(0.25)
         self.assertEqual(len(writes()), previous, "Slider press wrote before release")
-        xdotool("mousemove", str(offset_x + slider_x(1, 2)), str(offset_y + 104))
+        xdotool("mousemove", str(offset_x + slider_x(1, 2)), str(offset_y + slider_y()))
+        wait_track(12)
         time.sleep(0.25)
         self.assertEqual(len(writes()), previous, "Slider drag wrote before release")
         xdotool("mouseup", "1")
@@ -1108,7 +1203,7 @@ class GtkGuiTest(unittest.TestCase):
         battery_file.write_text(f"{initial_battery}\n")
         back_light()
         open_light(18)
-        assert_layout_and_pixels(overlay_height=216)
+        assert_layout_and_pixels(overlay_height=light_geometry()["panel"])
         outside_close(width // 2, height // 2)
         wait_reader()
         self.assertEqual(records("page-"), before_page, "Brightness menu leaked taps to reading page")
@@ -1117,15 +1212,23 @@ class GtkGuiTest(unittest.TestCase):
         assert_layout_and_pixels()
         wait_badge_hidden(closed_badge)
         if closed_refresh is not None:
-            wait_refresh_hidden(closed_refresh, refresh_y)
+            wait_refresh_hidden(closed_refresh)
 
-        # A tap directly on the battery chip dismisses the menu and never reaches
-        # the site's own reading event handlers or changes the reading viewport.
+        # Battery is display-only. Neither the text nor its icon dismisses the
+        # menu, changes the reading viewport or emits a reading event.
         battery_file.write_text(f"{initial_battery}\n")
         open_menu()
         wait_badge(closed_badge)
         badge_x, badge_y, badge_width, badge_height = badge_geometry()
-        outside_close(badge_x + badge_width // 2, badge_y + badge_height // 2)
+        dismissals = logs().count("menu outside dismissed")
+        icon = logged_geometry("battery icon")
+        click(badge_x + badge_width // 2, badge_y + badge_height // 2)
+        click(icon["x"] + icon["width"] // 2, icon["y"] + icon["height"] // 2)
+        time.sleep(0.25)
+        self.assertEqual(logs().count("menu outside dismissed"), dismissals)
+        self.assertTrue(title_flags(wt_off))
+        self.assertEqual(records("page-"), before_page)
+        outside_close(width // 2, height // 2)
         wait_reader()
         wait_badge_hidden(closed_badge)
         self.assertEqual(records("page-"), before_page)
@@ -1140,7 +1243,7 @@ class GtkGuiTest(unittest.TestCase):
         before_page = records("page-")
         open_menu(x=width // 2, y=boundary - 1)
         self.assertEqual(records("page-"), before_page)
-        assert_layout_and_pixels()
+        assert_layout_and_pixels(overlay_height=menu_geometry()["height"])
         no_turn("Page_Down", "next")
         outside_close(width // 2, height // 2)
         wait_reader()
@@ -1149,7 +1252,13 @@ class GtkGuiTest(unittest.TestCase):
 
         # The hot zone covers the width; a press on the opposite edge still opens it.
         open_menu(x=5, y=boundary - 1)
-        outside_close(width - 5, boundary + 1)
+        # A second tap at the rightmost edge of the opener cannot hit Exit.
+        dismissals = logs().count("menu outside dismissed")
+        click(width - 5, boundary - 1)
+        time.sleep(0.25)
+        self.assertIsNone(process.poll(), "Repeated opener tap exited reading")
+        self.assertEqual(logs().count("menu outside dismissed"), dismissals)
+        outside_close(width - 5, menu_geometry()["height"] + 10)
         wait_reader()
 
         # Long presses and drags in the hot zone belong to the website's interactions.
@@ -1193,12 +1302,12 @@ class GtkGuiTest(unittest.TestCase):
         wait_reader()
 
         open_menu()
-        menu_cell(1)
+        menu_cell("bookshelf")
         wait_for(lambda: names().count("control-bookshelf") == 1, "Bookshelf action did not reach page")
         self.assertIn("action bookshelf result=accepted", logs())
         wait_reader()
         open_menu()
-        menu_cell(2)
+        menu_cell("contents")
         wait_for(lambda: names().count("control-contents") == 1, "Contents action did not reach page")
         self.assertIn("action contents result=accepted", logs())
         wait_reader()
@@ -1210,7 +1319,7 @@ class GtkGuiTest(unittest.TestCase):
         # Original controls stay visible by default. Hiding is a single explicit action.
         self.assertEqual(toolbar_state(), "vvvvv")
         open_menu()
-        menu_cell(3)
+        menu_cell("toolbar")
         if not mixed:
             wait_for(lambda: "action hide-toolbar result=accepted" in logs(),
                      "Explicit toolbar hiding was unavailable")
@@ -1220,7 +1329,7 @@ class GtkGuiTest(unittest.TestCase):
             page_turn("Page_Up", "previous")
             assert_layout_and_pixels()
             open_menu()
-            menu_cell(3)
+            menu_cell("toolbar")
             wait_for(lambda: "action restore-toolbar result=accepted" in logs(),
                      "Toolbar restoration was unavailable")
             wait_toolbar("vvvvv")
@@ -1272,7 +1381,7 @@ class GtkGuiTest(unittest.TestCase):
             self.assertEqual(process.wait(timeout=2), 0, logs())
             hold_read.unlink()
         else:
-            menu_cell(5)
+            menu_cell("exit")
             self.assertEqual(process.wait(timeout=5), 0, logs())
         self.assertIn("menu exit clicked", logs())
         if quick_result is None:

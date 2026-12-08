@@ -133,17 +133,13 @@ static bool action_result = true;
 static int test_widgets[26];
 static bool brightness_sensitive[2];
 static char brightness_markup[128];
-static char battery_markup[96];
-static bool battery_visible;
-static int battery_x, battery_y, battery_moves;
-static bool refresh_visible, refresh_sensitive;
-static int refresh_x, refresh_y;
+static char brightness_status_text[160];
+static char battery_text[96];
+static bool main_menu_visible, refresh_sensitive;
 static int reloads;
 static int js_evaluations;
 static Widget *reloaded_view;
 static App *refresh_test_app;
-static Requisition menu_requisition = {1080, MENU_HEIGHT};
-static Requisition battery_requisition = {172, 49};
 static int brightness_draws;
 static int brightness_slider_width = 1080;
 static int forwarded_types[16], forwarded_count;
@@ -301,10 +297,15 @@ static void queue_draw(Widget *widget)
 }
 static void label_markup(Widget *widget, const char *markup)
 {
+    (void)widget;
+    snprintf(brightness_markup, sizeof(brightness_markup), "%s", markup);
+}
+static void label_text(Widget *widget, const char *text)
+{
     if (widget == &test_widgets[23])
-        snprintf(battery_markup, sizeof(battery_markup), "%s", markup);
-    else
-        snprintf(brightness_markup, sizeof(brightness_markup), "%s", markup);
+        snprintf(battery_text, sizeof(battery_text), "%s", text);
+    if (widget == &test_widgets[25])
+        snprintf(brightness_status_text, sizeof(brightness_status_text), "%s", text);
 }
 static void widget_allocation(Widget *widget, Allocation *allocation)
 {
@@ -314,12 +315,8 @@ static void widget_allocation(Widget *widget, Allocation *allocation)
 }
 static void widget_requisition(Widget *widget, Requisition *requisition)
 {
-    if (widget == &test_widgets[6]) {
-        *requisition = menu_requisition;
-    } else {
-        assert(widget == &test_widgets[22]);
-        *requisition = battery_requisition;
-    }
+    (void)widget;
+    *requisition = (Requisition){0, 0};
 }
 static void set_window_title(Widget *widget, const char *title)
 {
@@ -395,16 +392,7 @@ static void widget_size(Widget *widget, int width, int height)
 }
 static void layout_move(Widget *layout, Widget *widget, int x, int y)
 {
-    (void)layout;
-    if (widget == &test_widgets[22]) {
-        battery_x = x;
-        battery_y = y;
-        ++battery_moves;
-    }
-    if (widget == &test_widgets[25]) {
-        refresh_x = x;
-        refresh_y = y;
-    }
+    (void)layout; (void)widget; (void)x; (void)y;
 }
 static void reader_set_above(Widget *widget, Bool above)
 {
@@ -414,14 +402,12 @@ static void reader_set_above(Widget *widget, Bool above)
 static void widget_hide(Widget *widget)
 {
     hidden_widget = widget;
-    if (widget == &test_widgets[22]) battery_visible = false;
-    if (widget == &test_widgets[25]) refresh_visible = false;
+    if (widget == &test_widgets[6]) main_menu_visible = false;
 }
 static void widget_show_all(Widget *widget)
 {
     shown_widget = widget;
-    if (widget == &test_widgets[22]) battery_visible = true;
-    if (widget == &test_widgets[25]) refresh_visible = true;
+    if (widget == &test_widgets[6]) main_menu_visible = true;
 }
 static void widget_focus(Widget *widget)
 {
@@ -492,6 +478,7 @@ static void configure_stubs(void)
     api.gtk_button_set_label = button_label;
     api.gtk_widget_queue_draw = queue_draw;
     api.gtk_label_set_markup = label_markup;
+    api.gtk_label_set_text = label_text;
     api.gtk_widget_get_allocation = widget_allocation;
     api.gtk_widget_size_request = widget_requisition;
     api.gtk_window_set_title = set_window_title;
@@ -800,87 +787,80 @@ static void test_battery_menu(void)
 {
     App app = {0};
     setup_menu_app(&app);
-    app.battery_badge = &test_widgets[22];
     app.battery_label = &test_widgets[23];
     app.loaded = true;
     battery_available = true;
     battery_percent = 67;
     battery_reads = 0;
-    battery_visible = false;
-    menu_requisition = (Requisition){1080, 82};
-    battery_requisition = (Requisition){172, 49};
-    battery_moves = 0;
+    main_menu_visible = false;
 
     update_native_entry(&app);
-    assert(!battery_visible && battery_reads == 0);
+    assert(!main_menu_visible && battery_reads == 0);
     show_menu(&app);
-    assert(app.menu_open && battery_visible && battery_reads == 1);
-    assert(strstr(battery_markup, "电量 67%"));
-    assert(battery_moves == 1 && battery_x == 1080 - 172 && battery_y == 82);
-    assert(app.battery_badge_bounds.width == 172 && app.battery_badge_bounds.height == 49);
-    /* The final GTK allocation can grow beyond its initial requisition. */
-    Allocation menu_allocation = {0, 0, 1080, 90};
-    Allocation badge_allocation = {battery_x, battery_y, 180, 52};
-    on_menu_size(app.menu, &menu_allocation, &app);
-    on_battery_badge_size(app.battery_badge, &badge_allocation, &app);
-    assert(battery_moves == 3 && battery_x == 1080 - 180 && battery_y == 90);
-    assert(app.battery_badge_bounds.width == 180 && app.battery_badge_bounds.height == 52);
-    on_menu_size(app.menu, &menu_allocation, &app);
-    on_battery_badge_size(app.battery_badge, &badge_allocation, &app);
-    assert(battery_moves == 3);
+    assert(app.menu_open && main_menu_visible && battery_reads == 1);
+    assert(!strcmp(battery_text, "电量 67%") && app.battery_percent == 67);
     show_menu(&app);
     assert(battery_reads == 1);
     hide_menu(&app);
-    assert(!battery_visible);
+    assert(!main_menu_visible);
 
     battery_percent = 0;
     show_menu(&app);
-    assert(battery_reads == 2 && strstr(battery_markup, "电量 0%"));
+    assert(battery_reads == 2 && !strcmp(battery_text, "电量 0%") && app.battery_percent == 0);
     hide_menu(&app);
     battery_percent = 100;
-    battery_requisition.width = 194;
     show_menu(&app);
-    assert(battery_reads == 3 && strstr(battery_markup, "电量 100%"));
-    assert(battery_x == 1080 - 194 && battery_y == 82);
-    size_count = 0;
-    size_reader_layout(&app, 800, 1003);
-    assert(size_count == 4);
-    assert(sized_widgets[0] == app.reader_area && sized_widths[0] == 800 && sized_heights[0] == 1003);
-    assert(sized_widgets[2] == app.menu && sized_heights[2] == MENU_HEIGHT);
-    assert(sized_widgets[3] == app.handle_box);
-    assert(battery_x == 800 - 194 && battery_y == 82);
+    assert(battery_reads == 3 && !strcmp(battery_text, "电量 100%") && app.battery_percent == 100);
     hide_menu(&app);
 
     battery_percent = 101; /* Reject even if a backend reports success. */
     show_menu(&app);
-    assert(strstr(battery_markup, "电量未知"));
+    assert(!strcmp(battery_text, "电量 —") && app.battery_percent == -1);
     hide_menu(&app);
     battery_available = false;
     show_menu(&app);
-    assert(battery_visible && strstr(battery_markup, "电量未知"));
-    /* Tapping the badge itself is a native dismissal, never a page action. */
-    assert(on_reader_area_press(app.battery_badge, NULL, &app));
-    assert(on_reader_area_release(app.battery_badge, NULL, &app));
-    assert(!app.menu_open && !battery_visible);
-
-    int previous_moves = battery_moves;
-    on_menu_size(app.menu, &menu_allocation, &app);
-    on_battery_badge_size(app.battery_badge, &badge_allocation, &app);
-    size_count = 0;
-    size_reader_layout(&app, 810, 1003);
-    assert(battery_moves == previous_moves && size_count == 4);
+    assert(main_menu_visible && !strcmp(battery_text, "电量 —"));
+    /* The status line and protected gap consume taps without an action. */
+    assert(on_menu_panel_pointer(app.menu, NULL, &app));
+    assert(on_menu_panel_pointer(app.menu, NULL, &app));
+    assert(app.menu_open && main_menu_visible);
+    assert(on_reader_area_press(app.reader_area, NULL, &app));
+    assert(on_reader_area_release(app.reader_area, NULL, &app));
+    assert(!app.menu_open && !main_menu_visible);
     battery_available = true;
     battery_percent = 67;
-    menu_requisition = (Requisition){1080, MENU_HEIGHT};
-    battery_requisition = (Requisition){172, 49};
+}
+
+static void test_menu_geometry(void)
+{
+    const int dimensions[][3] = {{1080, 1440, 412}, {800, 1003, 292}, {600, 900, 248}};
+    for (size_t i = 0; i < sizeof(dimensions) / sizeof(dimensions[0]); ++i) {
+        int width = dimensions[i][0], height = dimensions[i][1];
+        int battery_width = ui_px(width, 180, 80);
+        MenuGeometry geometry = main_menu_geometry(width, height, 4, 0, 0, 0,
+            menu_exit_frame_width(width, ui_px(width, 152, 72)), battery_width, ui_px(width, 30, 16));
+        assert(geometry.total_height == dimensions[i][2]);
+        assert(geometry.footer_y > height / 5);
+        assert(geometry.exit.x - geometry.refresh.width >= (width + 2) / 3);
+        assert(geometry.exit.x + geometry.exit.width == width);
+        assert(geometry.actions[0].x == 0 && geometry.actions[3].x + geometry.actions[3].width == width);
+        assert(geometry.actions[0].y == geometry.status_height && geometry.actions[3].y == geometry.status_height);
+        assert(geometry.battery.width == battery_width);
+        assert(geometry.battery_icon.x + geometry.battery_icon.width == width - ui_px(width, 40, 8));
+        assert(geometry.battery.x + geometry.battery.width < geometry.battery_icon.x);
+    }
+    MenuGeometry large = main_menu_geometry(600, 900, 2, 80, 130, 90,
+        menu_exit_frame_width(600, 240), 220, 80);
+    assert(large.status_height >= 80 && large.row_height > 130 && large.footer_height > 90);
+    assert(large.actions[0].x == 0 && large.actions[1].x == 300);
+    assert(large.actions[2].x == 0 && large.actions[2].y == large.status_height + large.row_height);
+    assert(large.footer_y > 900 / 5 && large.exit.x - large.refresh.width >= 200);
 }
 
 static void setup_refresh_app(App *app)
 {
     setup_menu_app(app);
     app->menu_refresh = &test_widgets[24];
-    app->menu_refresh_box = &test_widgets[25];
-    app->battery_badge = &test_widgets[22];
     app->battery_label = &test_widgets[23];
     app->error_panel = &test_widgets[3];
     app->error_retry = &test_widgets[4];
@@ -1026,8 +1006,8 @@ static void test_hotspot(void)
     assert(size_count == 4);
     assert(sized_widgets[0] == app.reader_area && sized_widths[0] == 800 && sized_heights[0] == 1003);
     assert(sized_widgets[1] == app.hotspot && sized_widths[1] == 800 && sized_heights[1] == 200);
-    assert(sized_widgets[2] == app.menu && sized_heights[2] == MENU_HEIGHT);
-    assert(sized_widgets[3] == app.handle_box && sized_widths[3] == HANDLE_WIDTH);
+    assert(sized_widgets[2] == app.menu && sized_heights[2] == app.menu_geometry.total_height);
+    assert(sized_widgets[3] == app.handle_box && sized_widths[3] == ui_px(800, HANDLE_WIDTH, 48));
 }
 
 static void test_brightness_panel(void)
@@ -1042,6 +1022,7 @@ static void test_brightness_panel(void)
     app.brightness_exit = &test_widgets[19];
     app.brightness_label = &test_widgets[20];
     app.brightness_track = &test_widgets[21];
+    app.brightness_status = &test_widgets[25];
     app.loaded = true;
     app.options.mapped_input = true;
     app.options.awake_file = "/";
@@ -1051,35 +1032,43 @@ static void test_brightness_panel(void)
     light_write_result = FRONTLIGHT_OK;
 
     show_menu(&app);
-    assert(battery_visible && refresh_visible);
+    assert(main_menu_visible);
     on_menu_action(app.menu_brightness, &app);
     assert(app.menu_open && app.brightness_open && shown_widget == app.brightness_panel);
-    assert(!battery_visible && !refresh_visible);
+    assert(!main_menu_visible);
     assert(reader_above && app.brightness_pending && !app.brightness_known);
-    assert(strstr(brightness_markup, "读取中") && app.brightness_display == -1);
+    assert(strstr(brightness_markup, "—") && !strcmp(brightness_status_text, "读取中…") &&
+           app.brightness_display == -1);
     assert(!brightness_sensitive[0] && !brightness_sensitive[1]);
     assert(light_reads == 1 && light_writes == 0);
     poll_brightness(&app);
     assert(app.brightness_known && !app.brightness_pending && app.brightness_level == 12);
-    assert(strstr(brightness_markup, "12/24") && app.brightness_display == 12);
+    assert(!strcmp(brightness_markup, "12 / 24") && !strcmp(brightness_status_text, "已应用 12") &&
+           app.brightness_display == 12);
     assert(brightness_sensitive[0] && brightness_sensitive[1]);
 
     on_brightness_action(app.brightness_minus, &app);
     assert(light_steps == 1 && app.brightness_level == 12 && app.brightness_target == 11);
-    assert(app.brightness_pending && strstr(brightness_markup, "目标"));
+    assert(app.brightness_pending && !strcmp(brightness_markup, "12 / 24") &&
+           !strcmp(brightness_status_text, "目标 11 · 回读中"));
     on_brightness_action(app.brightness_plus, &app); /* No wait for the previous result. */
     assert(light_steps == 2 && app.brightness_target == 12 && light_writes == 2);
     poll_brightness(&app);
     assert(app.brightness_level == 12 && !app.brightness_pending);
 
-    BrightnessTrack geometry = brightness_track_geometry(1080, BRIGHTNESS_TRACK_HEIGHT);
-    assert(geometry.x == 32 && geometry.y == 26 && geometry.width == 1016 && geometry.height == 28);
-    ButtonEvent press = pointer_event(GDK_BUTTON_PRESS, 100, 286, 20);
-    ButtonEvent motion = pointer_event(3, 200, 793, 20);
-    ButtonEvent release = pointer_event(GDK_BUTTON_RELEASE, 300, 793, 20);
+    BrightnessGeometry panel = brightness_geometry(1080);
+    finish_brightness_geometry(&panel, 1080);
+    brightness_slider_width = panel.slider_width;
+    BrightnessTrack geometry = brightness_track_geometry(1080, panel.slider_width, panel.row);
+    assert(geometry.x == 12 && geometry.width == 672 && geometry.center_y == 48 &&
+           geometry.thumb_width == 24 && geometry.thumb_height == 64 && geometry.major_tick == 24);
+    ButtonEvent press = pointer_event(GDK_BUTTON_PRESS, 100, brightness_track_x(geometry, 6), 20);
+    ButtonEvent motion = pointer_event(3, 200, brightness_track_x(geometry, 18), 20);
+    ButtonEvent release = pointer_event(GDK_BUTTON_RELEASE, 300, brightness_track_x(geometry, 18), 20);
     assert(on_brightness_press(app.brightness_track, &press, &app));
     assert(app.brightness_dragging && app.brightness_display == 6 && light_sets == 0);
-    assert(strstr(brightness_markup, "预览"));
+    assert(!strcmp(brightness_markup, "<u>6 / 24</u>") &&
+           !strcmp(brightness_status_text, "预览 6 · 松手应用"));
     assert(on_brightness_motion(app.brightness_track, &motion.pointer, &app));
     assert(app.brightness_display == 18 && light_sets == 0 && light_writes == 2);
     int draws = brightness_draws;
@@ -1087,11 +1076,13 @@ static void test_brightness_panel(void)
     assert(brightness_draws == draws); /* Same logical preview does not redraw. */
     assert(on_brightness_release(app.brightness_track, &release, &app));
     assert(!app.brightness_dragging && app.brightness_target == 18 && app.brightness_pending);
-    assert(light_sets == 1 && light_writes == 3 && strstr(brightness_markup, "18/24"));
+    assert(light_sets == 1 && light_writes == 3 && !strcmp(brightness_markup, "12 / 24") &&
+           !strcmp(brightness_status_text, "目标 18 · 回读中"));
     assert(on_brightness_release(app.brightness_track, &release, &app));
     assert(light_sets == 1);
     poll_brightness(&app);
-    assert(app.brightness_level == 18 && !app.brightness_pending);
+    assert(app.brightness_level == 18 && !app.brightness_pending &&
+           !strcmp(brightness_markup, "18 / 24") && !strcmp(brightness_status_text, "已应用 18"));
 
     /* PagePress stays blocked for the whole child panel. */
     evaluations = 0;
@@ -1107,11 +1098,9 @@ static void test_brightness_panel(void)
     on_brightness_action(app.brightness_plus, &app);
     assert(app.brightness_pending);
     unsigned stale_token = app.brightness_latest_token;
-    battery_requisition.width = 190;
     on_brightness_action(app.brightness_back, &app);
-    assert(app.menu_open && !app.brightness_open && shown_widget == app.battery_badge && reader_above);
-    assert(battery_visible && refresh_visible && battery_x == 1080 - 190);
-    battery_requisition.width = 172;
+    assert(app.menu_open && !app.brightness_open && shown_widget == app.menu && reader_above);
+    assert(main_menu_visible);
     assert(light_cancels == 1);
     draws = brightness_draws;
     fake_frontlight.result = (FrontlightAsyncResult){stale_token, FRONTLIGHT_OK, 19};
@@ -1126,7 +1115,7 @@ static void test_brightness_panel(void)
     assert(on_reader_area_release(app.reader_area, NULL, &app));
     assert(!app.menu_open && !app.brightness_open);
     show_menu(&app);
-    assert(app.menu_open && !app.brightness_open && shown_widget == app.battery_badge);
+    assert(app.menu_open && !app.brightness_open && shown_widget == app.menu);
 
     light_level = FRONTLIGHT_MIN_LEVEL;
     on_menu_action(app.menu_brightness, &app);
@@ -1146,12 +1135,17 @@ static void test_brightness_panel(void)
     light_write_result = FRONTLIGHT_DIFFERENT;
     on_brightness_action(app.brightness_minus, &app);
     poll_brightness(&app);
-    assert(app.brightness_level == FRONTLIGHT_MAX_LEVEL && strstr(brightness_markup, "未达目标"));
+    assert(app.brightness_level == FRONTLIGHT_MAX_LEVEL &&
+           !strcmp(brightness_status_text, "目标 23 · 系统回读 24"));
     light_available = false;
     on_brightness_action(app.brightness_back, &app);
     on_menu_action(app.menu_brightness, &app);
     poll_brightness(&app);
-    assert(app.brightness_open && !app.brightness_known && strstr(brightness_markup, "不可用"));
+    assert(app.brightness_open && !app.brightness_known && strstr(brightness_markup, "—") &&
+           !strcmp(brightness_status_text, "无法读取本机亮度"));
+    app.options.mode = RUN_MODE_NORMAL;
+    render_brightness(&app);
+    assert(strstr(brightness_status_text, "可用 Kindle 快捷设置调节"));
     assert(!brightness_sensitive[0] && !brightness_sensitive[1]);
     int old_sets = light_sets;
     assert(on_brightness_press(app.brightness_track, &press, &app));
@@ -1163,9 +1157,34 @@ static void test_brightness_panel(void)
     quits = old_quits;
     frontlight_async_free(app.frontlight);
     light_available = true;
-    assert(brightness_position(-10, 1080) == FRONTLIGHT_MIN_LEVEL);
-    assert(brightness_position(2000, 1080) == FRONTLIGHT_MAX_LEVEL);
-    assert(brightness_position(10, 0) == -1);
+    assert(brightness_position(-10, panel.slider_width, 1080) == FRONTLIGHT_MIN_LEVEL);
+    assert(brightness_position(2000, panel.slider_width, 1080) == FRONTLIGHT_MAX_LEVEL);
+    assert(brightness_position(10, 0, 1080) == -1);
+}
+
+static void test_brightness_geometry(void)
+{
+    const int widths[] = {1080, 800, 600};
+    for (size_t i = 0; i < sizeof(widths) / sizeof(widths[0]); ++i) {
+        int width = widths[i];
+        BrightnessGeometry panel = brightness_geometry(width);
+        finish_brightness_geometry(&panel, width);
+        if (width == 1080) assert(panel.panel == BRIGHTNESS_PANEL_HEIGHT);
+        assert(panel.side >= 48 && panel.header >= 48 && panel.footer >= 48);
+        assert(panel.slider_x > panel.margin + panel.side && panel.slider_width > 0);
+        assert(panel.exit_x + panel.exit_width == width);
+        assert(panel.footer_y >= panel.slider_y + panel.row + panel.gap);
+        BrightnessTrack track = brightness_track_geometry(width, panel.slider_width, panel.row);
+        assert(track.major_tick > track.minor_tick && track.thumb_height > track.major_tick);
+        int previous = -1;
+        for (int level = FRONTLIGHT_MIN_LEVEL; level <= FRONTLIGHT_MAX_LEVEL; ++level) {
+            int x = brightness_track_x(track, level);
+            assert(x > previous && brightness_position(x, panel.slider_width, width) == level);
+            previous = x;
+        }
+        assert(track.x - track.thumb_width / 2 >= 0);
+        assert(previous + track.thumb_width / 2 < panel.slider_width);
+    }
 }
 
 static void test_document_failure(void)
@@ -1179,6 +1198,7 @@ static void test_document_failure(void)
     app.error_panel = &test_widgets[3];
     app.error_retry = &test_widgets[4];
     app.error_compat = &test_widgets[5];
+    app.error_exit = &test_widgets[25];
     for (size_t i = 0; i < 3; ++i) app.actions[i] = &test_widgets[i];
     expected_load = SITE_URL;
     loads = 0;
@@ -1214,6 +1234,10 @@ static void test_document_failure(void)
     assert(app.error_visible && !app.load_deadline && stops == 2);
     on_error_action(app.error_compat, &app);
     assert(app.compat_requested && quits == 1 && EXIT_COMPAT_WINDOW == 75);
+    app.compat_requested = false;
+    on_error_action(app.error_exit, &app);
+    assert(!app.compat_requested && quits == 2);
+    quits = 1;
 }
 
 static void test_document_ready_before_finish(void)
@@ -1274,33 +1298,23 @@ static void test_refresh_menu(void)
     setup_refresh_app(&app);
     size_count = 0;
     size_reader_layout(&app, 1077, 1440);
-    assert(size_count == 5);
+    assert(size_count == 4);
     assert(sized_widgets[0] == app.reader_area && sized_widths[0] == 1077);
     assert(sized_widgets[2] == app.menu && sized_widths[2] == 1077);
-    assert(sized_widgets[3] == app.menu_refresh_box && sized_widths[3] == 359 &&
-           sized_heights[3] == REFRESH_HEIGHT);
+    assert(app.menu_geometry.refresh.width == 359 && app.menu_geometry.refresh.y > 1440 / 5);
+    assert(app.menu_geometry.exit.x - app.menu_geometry.refresh.width >= 359);
 
-    /* Independent allocation callbacks still place both extras if initial
-     * requisition is unavailable. No URI exists until the actual load. */
-    menu_requisition = (Requisition){0, 0};
-    battery_requisition = (Requisition){0, 0};
+    /* The native shell opens even before the first valid URI arrives. */
     view_uri = frame_uri = "about:blank";
     reloads = 0;
     int old_loads = loads;
     show_menu(&app);
-    assert(refresh_visible && !refresh_sensitive && refresh_x == 0 && refresh_y == MENU_HEIGHT);
-    Allocation menu_size = {0, 0, 1077, 82};
-    Allocation badge_size = {0, 0, 190, 49};
-    on_menu_size(app.menu, &menu_size, &app);
-    on_battery_badge_size(app.battery_badge, &badge_size, &app);
-    assert(refresh_y == 82 && battery_y == 82 && battery_x == 1077 - 190);
+    assert(main_menu_visible && !refresh_sensitive);
     on_menu_action(app.menu_refresh, &app);
     assert(app.menu_open && reloads == 0 && loads == old_loads);
     assert(on_reader_area_press(app.reader_area, NULL, &app));
     assert(on_reader_area_release(app.reader_area, NULL, &app));
-    assert(!app.menu_open && !refresh_visible && !battery_visible);
-    menu_requisition = (Requisition){1077, 82};
-    battery_requisition = (Requisition){190, 49};
+    assert(!app.menu_open && !main_menu_visible);
 
     /* A first-party SPA may have a newer fragment in the WebView URI. */
     const char book[] = "https://ink.weread.qq.com/book?chapter=4#position";
@@ -1310,13 +1324,13 @@ static void test_refresh_menu(void)
     app.whisper_touch_enabled = true;
     app.document_epoch = 7;
     show_menu(&app);
-    assert(refresh_visible && refresh_sensitive && battery_visible);
+    assert(main_menu_visible && refresh_sensitive);
     int old_evaluations = js_evaluations;
     int old_aborts = session_aborts;
     refresh_test_app = &app;
     on_menu_action(app.menu_refresh, &app);
     assert(reloaded_view == app.view && reloads == 1 && loads == old_loads);
-    assert(!app.menu_open && !refresh_visible && !battery_visible && !reader_above);
+    assert(!app.menu_open && !main_menu_visible && !reader_above);
     assert(!app.loaded && !app.committed && !app.adapter_injected && !app.whisper_touch_enabled);
     assert(app.document_epoch > 7 && app.load_deadline == now_us + LOAD_TIMEOUT_US);
     assert(!strcmp(app.refresh_retry_uri, book));
@@ -1336,7 +1350,7 @@ static void test_refresh_menu(void)
     on_load_commit(app.view, &main_frame_value, &app);
     assert(app.committed && !app.loaded && app.load_deadline && app.handle_visible);
     on_menu_handle(app.menu_handle, &app);
-    assert(refresh_sensitive && refresh_visible);
+    assert(refresh_sensitive && main_menu_visible);
     old_evaluations = js_evaluations;
     ++now_us;
     on_menu_action(app.menu_refresh, &app);
@@ -1362,8 +1376,6 @@ static void test_refresh_menu(void)
     document_ready = true;
     assert(poll_signals(&app));
     assert(app.loaded && app.adapter_injected && !app.load_deadline && !app.refresh_retry_uri);
-    menu_requisition = (Requisition){1080, MENU_HEIGHT};
-    battery_requisition = (Requisition){172, 49};
 }
 
 static void test_refresh_origins(void)
@@ -1607,7 +1619,9 @@ int main(int argc, char **argv)
     test_whisper_touch_title();
     test_native_menu();
     test_battery_menu();
+    test_menu_geometry();
     test_hotspot();
+    test_brightness_geometry();
     test_brightness_panel();
     test_document_failure();
     test_document_ready_before_finish();

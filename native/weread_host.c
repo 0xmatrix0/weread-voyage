@@ -33,19 +33,21 @@
 #define APP_TITLE "L:A_N:application_ID:com.github.wereadvoyage.reader_PC:N_O:U"
 #define APP_TITLE_WT_OFF APP_TITLE "_WT:false_WTPB:false_WTNB:false"
 #define APP_TITLE_WT_ON APP_TITLE "_WT:true_WTPB:true_WTNB:true"
-#define MENU_HEIGHT 64
-#define REFRESH_HEIGHT 64
-#define BATTERY_BADGE_PAD_X 8
-#define BATTERY_BADGE_PAD_Y 4
-#define BRIGHTNESS_HEADER_HEIGHT 64
-#define BRIGHTNESS_TRACK_HEIGHT 80
-#define BRIGHTNESS_STEP_HEIGHT 72
-#define BRIGHTNESS_PANEL_HEIGHT (BRIGHTNESS_HEADER_HEIGHT + BRIGHTNESS_TRACK_HEIGHT + BRIGHTNESS_STEP_HEIGHT)
-#define HANDLE_WIDTH 132
-#define HANDLE_HEIGHT 56
+#define MENU_STATUS_HEIGHT 96
+#define MENU_MAIN_HEIGHT 136
+#define MENU_FOOTER_HEIGHT 112
+#define BRIGHTNESS_HEADER_HEIGHT 96
+#define BRIGHTNESS_NUMBER_HEIGHT 216
+#define BRIGHTNESS_TRACK_HEIGHT 152
+#define BRIGHTNESS_GAP_HEIGHT 32
+#define BRIGHTNESS_FOOTER_HEIGHT 112
+#define BRIGHTNESS_BOTTOM_HEIGHT 4
+#define BRIGHTNESS_PANEL_HEIGHT 612
+#define HANDLE_WIDTH 144
+#define HANDLE_HEIGHT 96
 #define HOTSPOT_HOLD_MS 450
 #define HOTSPOT_DRAG_PIXELS 18
-#define ERROR_BUTTON_HEIGHT 76
+#define ERROR_BUTTON_HEIGHT 120
 #define MAX_SCRIPT_BYTES (256 * 1024)
 #define LOAD_TIMEOUT_US (INT64_C(60) * 1000 * 1000)
 #define EXIT_TLS_UNAVAILABLE 3
@@ -94,6 +96,14 @@ typedef struct {
     int width, height;
 } Requisition;
 typedef struct {
+    int type;
+    void *window;
+    signed char send_event;
+    Allocation area;
+    void *region;
+    int count;
+} ExposeEvent;
+typedef struct {
     uint32_t pixel;
     uint16_t red, green, blue;
 } GdkColor;
@@ -101,6 +111,14 @@ typedef struct {
 enum {
     GTK_WINDOW_TOPLEVEL = 0,
     GTK_RELIEF_NONE = 2,
+    GTK_STATE_NORMAL = 0,
+    GTK_STATE_ACTIVE = 1,
+    GTK_STATE_INSENSITIVE = 4,
+    PANGO_SCALE = 1024,
+    PANGO_WEIGHT_NORMAL = 400,
+    PANGO_WEIGHT_BOLD = 700,
+    PANGO_ALIGN_CENTER = 1,
+    PANGO_WRAP_CHAR = 1,
     GDK_BUTTON_PRESS = 4,
     GDK_BUTTON_RELEASE = 7,
     GDK_POINTER_MOTION_MASK = 1 << 2,
@@ -130,23 +148,55 @@ enum {
     F(void, gtk_window_present, (Widget *)) \
     F(void, gtk_container_add, (Widget *, Widget *)) \
     F(void, gtk_container_set_border_width, (Widget *, UInt)) \
+    F(Widget *, gtk_alignment_new, (float, float, float, float)) \
+    F(void, gtk_alignment_set_padding, (Widget *, UInt, UInt, UInt, UInt)) \
+    F(Widget *, gtk_scrolled_window_new, (void *, void *)) \
+    F(void, gtk_scrolled_window_set_policy, (Widget *, int, int)) \
+    F(void, gtk_scrolled_window_set_shadow_type, (Widget *, int)) \
+    F(void, gtk_scrolled_window_add_with_viewport, (Widget *, Widget *)) \
+    F(void, gtk_viewport_set_shadow_type, (Widget *, int)) \
     F(Widget *, gtk_hbox_new, (Bool, int)) \
     F(Widget *, gtk_vbox_new, (Bool, int)) \
     F(Widget *, gtk_label_new, (const char *)) \
     F(void, gtk_label_set_line_wrap, (Widget *, Bool)) \
+    F(void, gtk_label_set_justify, (Widget *, int)) \
     F(void, gtk_label_set_markup, (Widget *, const char *)) \
+    F(void, gtk_label_set_text, (Widget *, const char *)) \
+    F(const char *, gtk_label_get_text, (Widget *)) \
     F(void, gtk_misc_set_padding, (Widget *, int, int)) \
+    F(void, gtk_misc_set_alignment, (Widget *, float, float)) \
     F(void, gtk_box_pack_start, (Widget *, Widget *, Bool, Bool, UInt)) \
     F(Widget *, gtk_button_new_with_label, (const char *)) \
     F(void, gtk_button_set_label, (Widget *, const char *)) \
+    F(Widget *, gtk_bin_get_child, (Widget *)) \
+    F(int, gtk_widget_get_state, (Widget *)) \
+    F(Bool, gtk_widget_has_focus, (Widget *)) \
+    F(void, gtk_widget_modify_bg, (Widget *, int, const GdkColor *)) \
+    F(void, gtk_widget_modify_fg, (Widget *, int, const GdkColor *)) \
+    F(void, gtk_widget_modify_font, (Widget *, const void *)) \
+    F(void *, gtk_widget_create_pango_layout, (Widget *, const char *)) \
+    F(void *, pango_font_description_from_string, (const char *)) \
+    F(void, pango_font_description_set_absolute_size, (void *, double)) \
+    F(void, pango_font_description_set_weight, (void *, int)) \
+    F(void, pango_font_description_free, (void *)) \
+    F(void, pango_layout_set_font_description, (void *, const void *)) \
+    F(void, pango_layout_set_width, (void *, int)) \
+    F(void, pango_layout_set_alignment, (void *, int)) \
+    F(void, pango_layout_set_wrap, (void *, int)) \
+    F(void, pango_layout_get_pixel_size, (void *, int *, int *)) \
     F(void, gtk_widget_get_allocation, (Widget *, Allocation *)) \
     F(void, gtk_widget_size_request, (Widget *, Requisition *)) \
     F(Widget *, gtk_drawing_area_new, (void)) \
     F(void, gtk_widget_queue_draw, (Widget *)) \
     F(void *, gdk_gc_new, (void *)) \
     F(void, gdk_gc_set_rgb_fg_color, (void *, const GdkColor *)) \
+    F(void, gdk_gc_set_clip_rectangle, (void *, const Allocation *)) \
     F(void, gdk_draw_rectangle, (void *, void *, Bool, int, int, int, int)) \
+    F(void, gdk_draw_layout, (void *, void *, int, int, void *)) \
     F(void, gtk_button_set_relief, (Widget *, int)) \
+    F(Widget *, gtk_fixed_new, (void)) \
+    F(void, gtk_fixed_put, (Widget *, Widget *, int, int)) \
+    F(void, gtk_fixed_move, (Widget *, Widget *, int, int)) \
     F(Widget *, gtk_layout_new, (void *, void *)) \
     F(void, gtk_layout_put, (Widget *, Widget *, int, int)) \
     F(void, gtk_layout_move, (Widget *, Widget *, int, int)) \
@@ -183,6 +233,8 @@ enum {
     F(void, g_object_get, (void *, const char *, ...)) \
     F(void *, g_object_ref, (void *)) \
     F(void, g_object_unref, (void *)) \
+    F(void *, g_object_get_data, (void *, const char *)) \
+    F(void, g_object_set_data_full, (void *, const char *, void *, void (*)(void *))) \
     F(void, g_free, (void *)) \
     F(Widget *, webkit_web_view_new, (void)) \
     F(void, webkit_web_view_load_uri, (Widget *, const char *)) \
@@ -223,6 +275,9 @@ static struct {
 } api;
 #undef DECLARE
 
+#define CONNECT(object, signal, callback, data) \
+    api.g_signal_connect_data((object), (signal), (Callback)(callback), (data), NULL, 0)
+
 static bool load_system_libraries(void)
 {
     const char *const libraries[][3] = {
@@ -260,6 +315,206 @@ static bool load_system_libraries(void)
     api.JSValueToNumber = (__typeof__(api.JSValueToNumber))
         dlsym(RTLD_DEFAULT, "JSValueToNumber");
     return true;
+}
+
+static int ui_px(int width, int base, int minimum)
+{
+    int value = (int)(((int64_t)width * base + 540) / 1080);
+    return value > minimum ? value : minimum;
+}
+
+static GdkColor ui_gray(unsigned gray)
+{
+    uint16_t value = (uint16_t)(gray * 257U);
+    return (GdkColor){0, value, value, value};
+}
+
+static void style_surface(Widget *widget, unsigned gray)
+{
+    GdkColor color = ui_gray(gray);
+    for (int state = GTK_STATE_NORMAL; state <= GTK_STATE_INSENSITIVE; ++state)
+        api.gtk_widget_modify_bg(widget, state, &color);
+}
+
+static const char label_font_key[] = "weread-label-font";
+
+static void style_label(Widget *label, int font_pixels, bool bold, unsigned gray)
+{
+    if (!label) return;
+    void *font = api.pango_font_description_from_string("Sans");
+    if (font) {
+        api.pango_font_description_set_absolute_size(font, (double)font_pixels * PANGO_SCALE);
+        api.pango_font_description_set_weight(font, bold ? PANGO_WEIGHT_BOLD : PANGO_WEIGHT_NORMAL);
+        api.gtk_widget_modify_font(label, font);
+        api.g_object_set_data_full(label, label_font_key, font, api.pango_font_description_free);
+    }
+    GdkColor normal = ui_gray(gray), disabled = ui_gray(153);
+    for (int state = GTK_STATE_NORMAL; state <= GTK_STATE_INSENSITIVE; ++state)
+        api.gtk_widget_modify_fg(label, state, state == GTK_STATE_INSENSITIVE ? &disabled : &normal);
+}
+
+static void *ui_text_layout(Widget *widget, const char *text, int wrap_width)
+{
+    void *layout = api.gtk_widget_create_pango_layout(widget, text);
+    void *font = api.g_object_get_data(widget, label_font_key);
+    if (layout && font) api.pango_layout_set_font_description(layout, font);
+    if (layout && wrap_width > 0) {
+        api.pango_layout_set_width(layout, wrap_width * PANGO_SCALE);
+        api.pango_layout_set_wrap(layout, PANGO_WRAP_CHAR);
+        api.pango_layout_set_alignment(layout, PANGO_ALIGN_CENTER);
+    }
+    return layout;
+}
+
+static Requisition ui_measure_text(Widget *widget, const char *text, int wrap_width)
+{
+    Requisition measured = {0};
+    void *layout = ui_text_layout(widget, text, wrap_width);
+    if (layout) {
+        api.pango_layout_get_pixel_size(layout, &measured.width, &measured.height);
+        api.g_object_unref(layout);
+    }
+    return measured;
+}
+
+static void ui_fill_rectangle(void *window, void *gc, unsigned gray, Allocation rect)
+{
+    if (rect.width <= 0 || rect.height <= 0) return;
+    GdkColor color = ui_gray(gray);
+    api.gdk_gc_set_rgb_fg_color(gc, &color);
+    api.gdk_draw_rectangle(window, gc, 1, rect.x, rect.y, rect.width, rect.height);
+}
+
+typedef struct {
+    int font_pixels, border_width;
+    int left, top, right, bottom;
+    unsigned border_edges;
+    bool bold;
+    unsigned foreground, background;
+} ButtonAppearance;
+
+static const char button_appearance_key[] = "weread-button-appearance";
+
+enum { UI_BORDER_LEFT = 1, UI_BORDER_TOP = 2, UI_BORDER_RIGHT = 4, UI_BORDER_BOTTOM = 8,
+       UI_BORDER_ALL = 15 };
+
+static void ui_draw_edges(void *window, void *gc, unsigned gray, Allocation face,
+                          int border, unsigned edges)
+{
+    if (edges & UI_BORDER_LEFT)
+        ui_fill_rectangle(window, gc, gray, (Allocation){face.x, face.y, border, face.height});
+    if (edges & UI_BORDER_TOP)
+        ui_fill_rectangle(window, gc, gray, (Allocation){face.x, face.y, face.width, border});
+    if (edges & UI_BORDER_RIGHT)
+        ui_fill_rectangle(window, gc, gray, (Allocation){face.x + face.width - border, face.y, border, face.height});
+    if (edges & UI_BORDER_BOTTOM)
+        ui_fill_rectangle(window, gc, gray, (Allocation){face.x, face.y + face.height - border, face.width, border});
+}
+
+/* Retain GtkButton input handling, and paint the face in the same grayscale
+ * on all GTK themes. This also keeps the visible frame smaller than the hit
+ * area when required. */
+static Bool on_flat_button_expose(Widget *widget, ExposeEvent *event, void *data)
+{
+    ButtonAppearance *appearance = data;
+    void *window = api.gtk_widget_get_window(widget);
+    Widget *label = api.gtk_bin_get_child(widget);
+    if (!window || !label) return 0;
+    void *gc = api.gdk_gc_new(window);
+    if (!gc) return 0;
+    if (event) api.gdk_gc_set_clip_rectangle(gc, &event->area);
+    Allocation bounds;
+    api.gtk_widget_get_allocation(widget, &bounds);
+    int state = api.gtk_widget_get_state(widget);
+    bool active = state == GTK_STATE_ACTIVE;
+    unsigned background = active ? (appearance->background == 0 ? 255 : 0) : appearance->background;
+    unsigned foreground = active ? (background == 0 ? 255 : 0) :
+        state == GTK_STATE_INSENSITIVE ? 153 : appearance->foreground;
+    Allocation face = {bounds.x + appearance->left, bounds.y + appearance->top,
+        bounds.width - appearance->left - appearance->right,
+        bounds.height - appearance->top - appearance->bottom};
+    ui_fill_rectangle(window, gc, active ? background : 255, bounds);
+    ui_fill_rectangle(window, gc, background, face);
+    if (appearance->border_width > 0)
+        ui_draw_edges(window, gc, state == GTK_STATE_INSENSITIVE ? 153 : 0, face,
+                      appearance->border_width, appearance->border_edges);
+    if (!active && state != GTK_STATE_INSENSITIVE && api.gtk_widget_has_focus(widget))
+        ui_draw_edges(window, gc, background == 0 ? 255 : 85,
+                      (Allocation){face.x + 4, face.y + 4, face.width - 8, face.height - 8},
+                      1, UI_BORDER_ALL);
+    int padding = appearance->font_pixels / 3;
+    int text_width = face.width - 2 * padding;
+    if (text_width > 0) {
+        void *layout = ui_text_layout(label, api.gtk_label_get_text(label), text_width);
+        if (layout) {
+            int text_height = 0;
+            api.pango_layout_get_pixel_size(layout, NULL, &text_height);
+            GdkColor ink = ui_gray(foreground);
+            api.gdk_gc_set_rgb_fg_color(gc, &ink);
+            api.gdk_draw_layout(window, gc, face.x + padding,
+                face.y + (face.height - text_height) / 2, layout);
+            api.g_object_unref(layout);
+        }
+    }
+    api.g_object_unref(gc);
+    return 1;
+}
+
+static void style_button(Widget *button, int font_pixels, bool bold,
+                         unsigned foreground, unsigned background, int border_width)
+{
+    api.gtk_button_set_relief(button, GTK_RELIEF_NONE);
+    style_label(api.gtk_bin_get_child(button), font_pixels, bold, foreground);
+    ButtonAppearance *appearance = api.g_object_get_data(button, button_appearance_key);
+    if (!appearance) {
+        appearance = calloc(1, sizeof(*appearance));
+        if (!appearance) return;
+        api.g_object_set_data_full(button, button_appearance_key, appearance, free);
+        api.g_signal_connect_data(button, "expose-event", (Callback)on_flat_button_expose,
+                                  appearance, NULL, 0);
+    }
+    appearance->font_pixels = font_pixels;
+    appearance->bold = bold;
+    appearance->foreground = foreground;
+    appearance->background = background;
+    appearance->border_width = border_width;
+    appearance->border_edges = UI_BORDER_ALL;
+}
+
+static void set_button_frame_insets(Widget *button, int left, int top, int right, int bottom)
+{
+    ButtonAppearance *appearance = api.g_object_get_data(button, button_appearance_key);
+    if (!appearance) return;
+    appearance->left = left;
+    appearance->top = top;
+    appearance->right = right;
+    appearance->bottom = bottom;
+}
+
+static void set_button_border_edges(Widget *button, unsigned edges)
+{
+    ButtonAppearance *appearance = api.g_object_get_data(button, button_appearance_key);
+    if (appearance) appearance->border_edges = edges;
+}
+
+static void set_styled_button_text(Widget *button, const char *text)
+{
+    api.gtk_button_set_label(button, text);
+    ButtonAppearance *appearance = api.g_object_get_data(button, button_appearance_key);
+    if (appearance)
+        style_label(api.gtk_bin_get_child(button), appearance->font_pixels,
+                    appearance->bold, appearance->foreground);
+    api.gtk_widget_queue_draw(button);
+}
+
+static Widget *ui_line(unsigned gray)
+{
+    Widget *line = api.gtk_event_box_new();
+    if (line) {
+        api.gtk_event_box_set_visible_window(line, 1);
+        style_surface(line, gray);
+    }
+    return line;
 }
 
 static bool has_property(Object *object, const char *property)
@@ -670,6 +925,13 @@ typedef struct {
 } Options;
 
 typedef struct {
+    int columns, status_height, row_height, main_height;
+    int footer_y, footer_height, total_height;
+    int exit_frame_width, exit_frame_height;
+    Allocation close, actions[4], refresh, exit, battery, battery_icon;
+} MenuGeometry;
+
+typedef struct {
     Options options;
     Widget *window;
     Widget *view;
@@ -678,11 +940,31 @@ typedef struct {
     Widget *error_panel;
     Widget *error_retry;
     Widget *error_compat;
+    Widget *error_exit;
+    Widget *error_body_alignment;
+    Widget *error_footer_alignment;
+    Widget *error_top_space;
+    Widget *error_title;
+    Widget *error_rule;
+    Widget *error_info;
+    Widget *error_note;
+    Widget *error_note_line;
+    Widget *error_note_gap;
+    Widget *error_title_gap;
+    Widget *error_info_gap;
+    Widget *error_note_top_gap;
+    Widget *error_note_bottom_gap;
+    Widget *error_buttons_gap;
+    Widget *error_bottom_space;
+    int error_width;
+    int error_height;
     Widget *menu;
+    Widget *menu_body;
+    Widget *menu_lines[7];
     Widget *menu_refresh;
-    Widget *menu_refresh_box;
-    Widget *battery_badge;
     Widget *battery_label;
+    Widget *battery_icon;
+    int battery_percent;
     Widget *brightness_panel;
     Widget *menu_brightness;
     Widget *brightness_back;
@@ -691,6 +973,12 @@ typedef struct {
     Widget *brightness_exit;
     Widget *brightness_label;
     Widget *brightness_track;
+    Widget *brightness_layout;
+    Widget *brightness_title;
+    Widget *brightness_status;
+    Widget *brightness_header_rule;
+    Widget *brightness_footer_rule;
+    Widget *brightness_bottom_rule;
     Widget *menu_handle;
     Widget *handle_box;
     Widget *hotspot;
@@ -728,6 +1016,7 @@ typedef struct {
     int brightness_target;
     int brightness_preview;
     int brightness_display;
+    int brightness_requested_level;
     unsigned int brightness_token;
     unsigned int brightness_latest_token;
     int brightness_request_kind;
@@ -749,8 +1038,7 @@ typedef struct {
     UInt hold_timer;
     Event *touch_press;
     int viewport_width, viewport_height;
-    int menu_extras_y;
-    Allocation battery_badge_bounds;
+    MenuGeometry menu_geometry;
     bool focused;
     bool reader_status_known;
     bool reader_turn_ready;
@@ -995,8 +1283,11 @@ static void sync_toolbar_action(App *app)
         "(function(){" OFFICIAL_JS_GUARD "var a=window.__wereadVoyageReader;"
         "return !!(a&&!a.isOriginalLayout());})();";
     app->original_layout = !evaluate_boolean(app, hidden_script);
-    if (app->actions[2])
-        api.gtk_button_set_label(app->actions[2], app->original_layout ? "隐藏底栏" : "恢复底栏");
+    if (app->actions[2]) {
+        const char *label = app->original_layout ? "隐藏底栏" : "恢复底栏";
+        if (app->menu_body) set_styled_button_text(app->actions[2], label);
+        else api.gtk_button_set_label(app->actions[2], label);
+    }
 }
 
 static bool perform_action(App *app, unsigned int action)
@@ -1410,84 +1701,203 @@ static void refresh_battery_badge(App *app)
 {
     if (!app->battery_label) return;
     int percent = -1;
-    char markup[96];
+    char label[48];
     if (battery_read_percent(&percent) && percent >= 0 && percent <= 100) {
-        snprintf(markup, sizeof(markup),
-                 "<span size='large' weight='bold'>电量 %d%%</span>", percent);
+        snprintf(label, sizeof(label), "电量 %d%%", percent);
         char message[48];
         snprintf(message, sizeof(message), "battery percent=%d", percent);
         log_event(app, message);
     } else {
-        snprintf(markup, sizeof(markup), "<b>电量未知</b>");
+        percent = -1;
+        snprintf(label, sizeof(label), "电量 —");
         log_event(app, "battery unavailable");
     }
-    api.gtk_label_set_markup(app->battery_label, markup);
+    app->battery_percent = percent;
+    api.gtk_label_set_text(app->battery_label, label);
+    if (app->battery_icon) api.gtk_widget_queue_draw(app->battery_icon);
 }
 
-static void position_battery_badge(App *app, int menu_height, int width, int height)
+static int menu_max(int a, int b)
 {
-    if (!app->battery_badge || !app->menu_open || app->brightness_open ||
-        menu_height <= 0 || width <= 0 || height <= 0) return;
-    int x = app->viewport_width > width ? app->viewport_width - width : 0;
-    Allocation previous = app->battery_badge_bounds;
-    if (previous.x == x && previous.y == menu_height &&
-        previous.width == width && previous.height == height) return;
-    app->battery_badge_bounds = (Allocation){x, menu_height, width, height};
-    if (previous.x != x || previous.y != menu_height)
-        api.gtk_layout_move(app->layout, app->battery_badge, x, menu_height);
-    char message[96];
+    return a > b ? a : b;
+}
+
+static int menu_exit_frame_width(int width, int text_width)
+{
+    int requested = menu_max(ui_px(width, 280, 48), text_width + 2 * ui_px(width, 32, 8));
+    int available = width - ui_px(width, 360, 48) - (width + 2) / 3 - ui_px(width, 40, 8);
+    return requested < available ? requested : menu_max(available, 48);
+}
+
+static MenuGeometry main_menu_geometry(int width, int height, int columns,
+                                       int status_text_height, int action_text_height,
+                                       int footer_text_height, int exit_frame_width,
+                                       int battery_width, int battery_height)
+{
+    MenuGeometry geometry = {0};
+    int pad = ui_px(width, 16, 8);
+    int margin = ui_px(width, 40, 8);
+    geometry.columns = columns;
+    geometry.status_height = menu_max(ui_px(width, MENU_STATUS_HEIGHT, 48), status_text_height + 2 * pad);
+    geometry.row_height = menu_max(ui_px(width, MENU_MAIN_HEIGHT, 48), action_text_height + 2 * pad);
+    geometry.main_height = geometry.row_height * (4 / columns);
+    int main_end = geometry.status_height + geometry.main_height;
+    int gap = menu_max(ui_px(width, 24, 12), height / 5 + ui_px(width, 8, 1) - main_end);
+    geometry.footer_y = main_end + gap;
+    geometry.exit_frame_width = exit_frame_width;
+    geometry.exit_frame_height = menu_max(ui_px(width, 88, 40), footer_text_height + 2 * pad);
+    geometry.footer_height = menu_max(ui_px(width, MENU_FOOTER_HEIGHT, 48),
+        geometry.exit_frame_height + ui_px(width, 24, 8));
+    geometry.total_height = geometry.footer_y + geometry.footer_height + ui_px(width, 4, 2);
+    geometry.close = (Allocation){0, 0, ui_px(width, 240, 48), geometry.status_height};
+    for (int i = 0; i < 4; ++i) {
+        int column = i % columns;
+        int left = width * column / columns;
+        int right = width * (column + 1) / columns;
+        geometry.actions[i] = (Allocation){left, geometry.status_height + i / columns * geometry.row_height,
+                                           right - left, geometry.row_height};
+    }
+    geometry.refresh = (Allocation){0, geometry.footer_y, ui_px(width, 360, 48), geometry.footer_height};
+    int exit_width = exit_frame_width + margin;
+    geometry.exit = (Allocation){width - exit_width, geometry.footer_y, exit_width, geometry.footer_height};
+    int icon_width = ui_px(width, 44, 20), icon_height = ui_px(width, 22, 10);
+    geometry.battery_icon = (Allocation){width - margin - icon_width,
+        (geometry.status_height - icon_height) / 2, icon_width, icon_height};
+    geometry.battery = (Allocation){geometry.battery_icon.x - ui_px(width, 8, 4) - battery_width,
+        (geometry.status_height - battery_height) / 2, battery_width, battery_height};
+    return geometry;
+}
+
+static void place_menu_child(App *app, Widget *widget, Allocation rect)
+{
+    api.gtk_fixed_move(app->menu_body, widget, rect.x, rect.y);
+    api.gtk_widget_set_size_request(widget, rect.width, rect.height);
+}
+
+static void layout_main_menu(App *app)
+{
+    int width = app->viewport_width, height = app->viewport_height;
+    int font = ui_px(width, 38, 20);
+    int note_font = ui_px(width, 30, 16);
+    int border = ui_px(width, 2, 1);
+    Widget *actions[] = {app->actions[1], app->actions[0], app->menu_brightness, app->actions[2]};
+    MenuGeometry geometry = main_menu_geometry(width, height, 4, 0, 0, 0,
+        menu_exit_frame_width(width, 0), 0, 0);
+    if (!app->menu_body) {
+        app->menu_geometry = geometry;
+        api.gtk_widget_set_size_request(app->menu, width, geometry.total_height);
+        return;
+    }
+    for (int i = 0; i < 4; ++i) style_button(actions[i], font, false, 0, 255, 0);
+    style_button(app->menu_close, font, false, 0, 255, 0);
+    style_button(app->menu_refresh, font, false, 0, 255, 0);
+    style_button(app->menu_exit, font, false, 0, 255, border);
+    style_label(app->battery_label, note_font, false, 85);
+
+    Requisition close = ui_measure_text(api.gtk_bin_get_child(app->menu_close), "收起", 0);
+    Requisition battery = ui_measure_text(app->battery_label, "电量 100%", 0);
+    Requisition unknown = ui_measure_text(app->battery_label, "电量 —", 0);
+    battery.width = menu_max(battery.width, unknown.width);
+    battery.height = menu_max(battery.height, unknown.height);
+    Widget *toolbar = api.gtk_bin_get_child(app->actions[2]);
+    Requisition three_chars = ui_measure_text(toolbar, "隐藏底", 0);
+    int padding = font / 3;
+    int columns = width / 4 >= three_chars.width + 2 * padding ? 4 : 2;
+    int action_text_width = width / columns - 2 * padding;
+    int action_height = 0;
+    const char *const texts[] = {"目录", "书架", "亮度", "隐藏底栏", "恢复底栏"};
+    for (int i = 0; i < 5; ++i) {
+        Widget *label = api.gtk_bin_get_child(actions[i < 4 ? i : 3]);
+        Requisition text = ui_measure_text(label, texts[i], action_text_width);
+        action_height = menu_max(action_height, text.height);
+    }
+    Widget *exit_label = api.gtk_bin_get_child(app->menu_exit);
+    Requisition exit = ui_measure_text(exit_label, "退出阅读", 0);
+    int frame_width = menu_exit_frame_width(width, exit.width);
+    exit = ui_measure_text(exit_label, "退出阅读", frame_width - 2 * padding);
+    Requisition refresh = ui_measure_text(api.gtk_bin_get_child(app->menu_refresh),
+        "刷新本页", ui_px(width, 360, 48) - 2 * padding);
+    geometry = main_menu_geometry(width, height, columns, menu_max(close.height, battery.height),
+        action_height, menu_max(exit.height, refresh.height), frame_width,
+        menu_max(battery.width, 1), menu_max(battery.height, note_font));
+    app->menu_geometry = geometry;
+    api.gtk_widget_set_size_request(app->menu, width, geometry.total_height);
+    place_menu_child(app, app->menu_close, geometry.close);
+    for (int i = 0; i < 4; ++i) place_menu_child(app, actions[i], geometry.actions[i]);
+    place_menu_child(app, app->menu_refresh, geometry.refresh);
+    place_menu_child(app, app->menu_exit, geometry.exit);
+    int exit_padding = (geometry.footer_height - geometry.exit_frame_height) / 2;
+    set_button_frame_insets(app->menu_exit, 0, exit_padding, geometry.exit.width - frame_width,
+        geometry.footer_height - geometry.exit_frame_height - exit_padding);
+    place_menu_child(app, app->battery_label, geometry.battery);
+    place_menu_child(app, app->battery_icon, geometry.battery_icon);
+
+    int row_y = geometry.status_height;
+    int row = geometry.row_height;
+    int inset = ui_px(width, 28, 10);
+    place_menu_child(app, app->menu_lines[0], (Allocation){0, row_y - border, width, border});
+    if (columns == 4) {
+        place_menu_child(app, app->menu_lines[1], (Allocation){width / 4, row_y + inset, border, row - 2 * inset});
+        place_menu_child(app, app->menu_lines[2], (Allocation){width / 2, row_y, border, row});
+        place_menu_child(app, app->menu_lines[3], (Allocation){width * 3 / 4, row_y + inset, border, row - 2 * inset});
+    } else {
+        place_menu_child(app, app->menu_lines[1], (Allocation){width / 2, row_y + inset, border, row - 2 * inset});
+        place_menu_child(app, app->menu_lines[2], (Allocation){0, row_y + row - border, width, border});
+        place_menu_child(app, app->menu_lines[3], (Allocation){width / 2, row_y + row + inset, border, row - 2 * inset});
+    }
+    place_menu_child(app, app->menu_lines[4], (Allocation){0, row_y + geometry.main_height - border, width, border});
+    place_menu_child(app, app->menu_lines[5], (Allocation){0, geometry.footer_y - border, width, border});
+    place_menu_child(app, app->menu_lines[6], (Allocation){0, geometry.footer_y + geometry.footer_height,
+        width, ui_px(width, 4, 2)});
+
+    char message[224];
+    snprintf(message, sizeof(message),
+        "menu geometry width=%d height=%d status=%d main=%d columns=%d row=%d footer-y=%d footer-height=%d refresh-width=%d exit-x=%d",
+        width, geometry.total_height, geometry.status_height, geometry.main_height, columns,
+        row, geometry.footer_y, geometry.footer_height, geometry.refresh.width, geometry.exit.x);
+    log_event(app, message);
     snprintf(message, sizeof(message), "battery badge x=%d y=%d width=%d height=%d",
-             x, menu_height, width, height);
+        geometry.battery.x, geometry.battery.y, geometry.battery.width, geometry.battery.height);
+    log_event(app, message);
+    snprintf(message, sizeof(message), "battery icon x=%d y=%d width=%d height=%d",
+        geometry.battery_icon.x, geometry.battery_icon.y, geometry.battery_icon.width, geometry.battery_icon.height);
     log_event(app, message);
 }
 
-static void position_menu_extras(App *app, int menu_height)
+static Bool on_battery_expose(Widget *widget, ExposeEvent *event, void *data)
 {
-    if (!app->menu_open || app->brightness_open || menu_height <= 0) return;
-    if (app->menu_extras_y != menu_height) {
-        app->menu_extras_y = menu_height;
-        if (app->menu_refresh_box)
-            api.gtk_layout_move(app->layout, app->menu_refresh_box, 0, menu_height);
-    }
-    position_battery_badge(app, menu_height, app->battery_badge_bounds.width,
-                           app->battery_badge_bounds.height);
-}
-
-static void on_menu_size(Widget *widget, Allocation *allocation, void *data)
-{
-    (void)widget;
-    position_menu_extras(data, allocation->height);
-}
-
-static void on_battery_badge_size(Widget *widget, Allocation *allocation, void *data)
-{
-    (void)widget;
     App *app = data;
-    position_battery_badge(app, app->menu_extras_y, allocation->width,
-                           allocation->height);
+    void *window = api.gtk_widget_get_window(widget);
+    if (!window) return 0;
+    void *gc = api.gdk_gc_new(window);
+    if (!gc) return 0;
+    if (event) api.gdk_gc_set_clip_rectangle(gc, &event->area);
+    Allocation bounds;
+    api.gtk_widget_get_allocation(widget, &bounds);
+    int border = ui_px(app->viewport_width, 2, 1);
+    int terminal = ui_px(app->viewport_width, 5, 2);
+    int body = bounds.width - terminal;
+    ui_fill_rectangle(window, gc, 255, (Allocation){0, 0, bounds.width, bounds.height});
+    ui_draw_edges(window, gc, 0, (Allocation){0, 0, body, bounds.height}, border, UI_BORDER_ALL);
+    ui_fill_rectangle(window, gc, 0, (Allocation){body, bounds.height / 3, terminal, bounds.height / 3});
+    if (app->battery_percent > 0)
+        ui_fill_rectangle(window, gc, 0, (Allocation){2 * border, 2 * border,
+            (body - 4 * border) * app->battery_percent / 100, bounds.height - 4 * border});
+    api.g_object_unref(gc);
+    return 1;
 }
 
-/* The refresh button and battery status occupy opposite sides beneath the
- * native button row, with the reader exposed between them. */
+static Bool on_menu_panel_pointer(Widget *widget, Event *event, void *data)
+{
+    (void)widget; (void)event; (void)data;
+    return 1;
+}
+
 static void show_main_menu_widgets(App *app)
 {
+    refresh_battery_badge(app);
     api.gtk_widget_show_all(app->menu);
     raise_widget_window(app->menu);
-    Requisition menu = {0};
-    api.gtk_widget_size_request(app->menu, &menu);
-    position_menu_extras(app, menu.height > 0 ? menu.height : MENU_HEIGHT);
-    if (app->menu_refresh_box) {
-        api.gtk_widget_show_all(app->menu_refresh_box);
-        raise_widget_window(app->menu_refresh_box);
-    }
-    if (app->battery_badge) {
-        refresh_battery_badge(app);
-        api.gtk_widget_show_all(app->battery_badge);
-        Requisition badge = {0};
-        api.gtk_widget_size_request(app->battery_badge, &badge);
-        position_battery_badge(app, app->menu_extras_y, badge.width, badge.height);
-        raise_widget_window(app->battery_badge);
-    }
 }
 
 static void show_menu(App *app)
@@ -1512,8 +1922,6 @@ static void hide_menu(App *app)
     app->menu_open = false;
     reset_brightness(app);
     api.gtk_widget_hide(app->menu);
-    if (app->menu_refresh_box) api.gtk_widget_hide(app->menu_refresh_box);
-    if (app->battery_badge) api.gtk_widget_hide(app->battery_badge);
     if (app->brightness_panel) api.gtk_widget_hide(app->brightness_panel);
     api.gtk_event_box_set_above_child(app->reader_area, 0);
     if (!app->error_visible && app->focused) api.gtk_widget_grab_focus(app->view);
@@ -1882,26 +2290,85 @@ enum {
 };
 
 typedef struct {
-    int x, y, width, height;
+    int x, width, center_y, stroke, fill;
+    int thumb_width, thumb_height, tick_y, minor_tick, major_tick, label_y;
 } BrightnessTrack;
+
+typedef struct {
+    int margin, stroke, heavy, header, value, status, row, gap, footer;
+    int back_width, side, slider_x, slider_width, slider_y, footer_y, panel;
+    int exit_face_width, exit_face_height, exit_x, exit_width;
+} BrightnessGeometry;
 
 static bool valid_brightness_level(int level)
 {
     return level >= FRONTLIGHT_MIN_LEVEL && level <= FRONTLIGHT_MAX_LEVEL;
 }
 
-static BrightnessTrack brightness_track_geometry(int width, int height)
+static int larger(int a, int b)
 {
-    int margin = width >= 96 ? 32 : width / 8;
-    int track_height = height >= 40 ? 28 : height / 2;
-    BrightnessTrack track = {margin, (height - track_height) / 2,
-                             width - 2 * margin, track_height};
+    return a > b ? a : b;
+}
+
+static BrightnessGeometry brightness_geometry(int width)
+{
+    BrightnessGeometry g = {0};
+    g.margin = ui_px(width, 40, 1);
+    g.stroke = ui_px(width, 2, 1);
+    g.heavy = ui_px(width, BRIGHTNESS_BOTTOM_HEIGHT, 2);
+    g.header = ui_px(width, BRIGHTNESS_HEADER_HEIGHT, 48);
+    g.value = ui_px(width, 144, 1);
+    g.status = ui_px(width, BRIGHTNESS_NUMBER_HEIGHT, 1) - g.value;
+    g.row = ui_px(width, BRIGHTNESS_TRACK_HEIGHT, 48);
+    g.gap = ui_px(width, BRIGHTNESS_GAP_HEIGHT, 1);
+    g.footer = ui_px(width, BRIGHTNESS_FOOTER_HEIGHT, 48);
+    g.back_width = ui_px(width, 240, 48);
+    g.side = ui_px(width, 120, 48);
+    g.exit_face_width = ui_px(width, 280, 48);
+    g.exit_face_height = ui_px(width, 88, 48);
+    return g;
+}
+
+static void finish_brightness_geometry(BrightnessGeometry *g, int width)
+{
+    g->slider_x = g->margin + g->side + ui_px(width, 32, 1);
+    g->slider_width = width - 2 * g->slider_x;
+    g->slider_y = g->header + g->value + g->status;
+    g->footer_y = g->slider_y + g->row + g->gap;
+    g->panel = g->footer_y + g->footer + g->heavy;
+    g->exit_width = g->margin + g->exit_face_width;
+    g->exit_x = width - g->exit_width;
+}
+
+static BrightnessTrack brightness_track_geometry(int viewport, int width, int height)
+{
+    BrightnessTrack track = {0};
+    int row = ui_px(viewport, BRIGHTNESS_TRACK_HEIGHT, 48);
+    int offset = larger(0, (height - row) / 2);
+    track.thumb_width = ui_px(viewport, 24, 2);
+    track.thumb_height = ui_px(viewport, 64, 2);
+    track.stroke = ui_px(viewport, 2, 1);
+    track.fill = ui_px(viewport, 8, 2);
+    track.x = (track.thumb_width + 1) / 2;
+    track.width = width - 2 * track.x;
+    track.center_y = offset + ui_px(viewport, 48, 1);
+    track.tick_y = track.center_y + track.thumb_height / 2 + ui_px(viewport, 4, 1);
+    track.minor_tick = ui_px(viewport, 12, 1);
+    track.major_tick = ui_px(viewport, 24, 2);
+    track.label_y = track.tick_y + track.major_tick + ui_px(viewport, 4, 1);
     return track;
 }
 
-static int brightness_position(double x, int width)
+static int brightness_track_x(BrightnessTrack track, int level)
 {
-    BrightnessTrack track = brightness_track_geometry(width, BRIGHTNESS_TRACK_HEIGHT);
+    int range = FRONTLIGHT_MAX_LEVEL - FRONTLIGHT_MIN_LEVEL;
+    return track.x + ((track.width - 1) * (level - FRONTLIGHT_MIN_LEVEL) + range / 2) / range;
+}
+
+static int brightness_position(double x, int width, int viewport)
+{
+    BrightnessTrack track = brightness_track_geometry(viewport, width,
+        ui_px(viewport, BRIGHTNESS_TRACK_HEIGHT, 48));
     int range = FRONTLIGHT_MAX_LEVEL - FRONTLIGHT_MIN_LEVEL;
     if (track.width < 2 || x != x) return -1;
     if (x <= track.x) return FRONTLIGHT_MIN_LEVEL;
@@ -1909,19 +2376,8 @@ static int brightness_position(double x, int width)
     return FRONTLIGHT_MIN_LEVEL + (int)((x - track.x) * range / (track.width - 1) + 0.5);
 }
 
-static void brightness_rectangle(void *window, void *gc, bool black,
-                                 int x, int y, int width, int height)
-{
-    if (width <= 0 || height <= 0) return;
-    uint16_t value = black ? 0 : 65535;
-    GdkColor color = {0, value, value, value};
-    api.gdk_gc_set_rgb_fg_color(gc, &color);
-    api.gdk_draw_rectangle(window, gc, 1, x, y, width, height);
-}
-
-/* Do not rely on the Kindle GTK theme's scale/trough artwork. The drawing
- * area uses explicit black and white geometry, including the selected fill,
- * a striped marker and five major tick marks. */
+/* The whole central row is an input target, while the e-ink track has a fine
+ * rule, a bold applied/preview portion and one tick for every logical level. */
 static Bool on_brightness_expose(Widget *widget, Event *event, void *data)
 {
     (void)event;
@@ -1932,27 +2388,40 @@ static Bool on_brightness_expose(Widget *widget, Event *event, void *data)
     if (!window || allocation.width <= 0 || allocation.height <= 0) return 0;
     void *gc = api.gdk_gc_new(window);
     if (!gc) return 0;
-    BrightnessTrack track = brightness_track_geometry(allocation.width, allocation.height);
-    brightness_rectangle(window, gc, false, 0, 0, allocation.width, allocation.height);
-    brightness_rectangle(window, gc, true, track.x, track.y, track.width, track.height);
-    brightness_rectangle(window, gc, false, track.x + 3, track.y + 3,
-                         track.width - 6, track.height - 6);
-    int range = FRONTLIGHT_MAX_LEVEL - FRONTLIGHT_MIN_LEVEL;
-    for (int level = FRONTLIGHT_MIN_LEVEL; level <= FRONTLIGHT_MAX_LEVEL; level += 6) {
-        int offset = ((track.width - 1) * (level - FRONTLIGHT_MIN_LEVEL) + range / 2) / range;
-        brightness_rectangle(window, gc, true, track.x + offset - 1,
-                             track.y + track.height + 5, 3, 7);
+    BrightnessTrack track = brightness_track_geometry(app->viewport_width,
+        allocation.width, allocation.height);
+    unsigned gray = app->brightness_known ? 0 : 153;
+    ui_fill_rectangle(window, gc, 255, (Allocation){0, 0, allocation.width, allocation.height});
+    ui_fill_rectangle(window, gc, gray, (Allocation){track.x, track.center_y - track.stroke / 2,
+                                                    track.width, track.stroke});
+    for (int level = FRONTLIGHT_MIN_LEVEL; level <= FRONTLIGHT_MAX_LEVEL; ++level) {
+        int at = brightness_track_x(track, level);
+        bool major = level == 0 || level == 12 || level == 24;
+        ui_fill_rectangle(window, gc, gray, (Allocation){at - track.stroke / 2, track.tick_y,
+            track.stroke, major ? track.major_tick : track.minor_tick});
+        if (major) {
+            char text[4];
+            snprintf(text, sizeof(text), "%d", level);
+            void *layout = ui_text_layout(widget, text, 0);
+            if (layout) {
+                int text_width = 0;
+                api.pango_layout_get_pixel_size(layout, &text_width, NULL);
+                int left = larger(0, at - text_width / 2);
+                if (left + text_width > allocation.width)
+                    left = larger(0, allocation.width - text_width);
+                GdkColor ink = ui_gray(gray);
+                api.gdk_gc_set_rgb_fg_color(gc, &ink);
+                api.gdk_draw_layout(window, gc, left, track.label_y, layout);
+                api.g_object_unref(layout);
+            }
+        }
     }
-    if (valid_brightness_level(app->brightness_display)) {
-        int level = app->brightness_display - FRONTLIGHT_MIN_LEVEL;
-        int fill = ((track.width - 6) * level + range / 2) / range;
-        int marker = track.x + ((track.width - 1) * level + range / 2) / range;
-        brightness_rectangle(window, gc, true, track.x + 3, track.y + 3,
-                             fill, track.height - 6);
-        brightness_rectangle(window, gc, true, marker - 5, track.y - 8,
-                             11, track.height + 16);
-        brightness_rectangle(window, gc, false, marker - 1, track.y - 5,
-                             3, track.height + 10);
+    if (app->brightness_known && valid_brightness_level(app->brightness_display)) {
+        int marker = brightness_track_x(track, app->brightness_display);
+        ui_fill_rectangle(window, gc, 0, (Allocation){track.x, track.center_y - track.fill / 2,
+                                                      marker - track.x, track.fill});
+        ui_fill_rectangle(window, gc, 0, (Allocation){marker - track.thumb_width / 2,
+            track.center_y - track.thumb_height / 2, track.thumb_width, track.thumb_height});
     }
     api.g_object_unref(gc);
     return 1;
@@ -1960,26 +2429,38 @@ static Bool on_brightness_expose(Widget *widget, Event *event, void *data)
 
 static void render_brightness(App *app)
 {
-    int level = -1;
-    const char *label = "亮度不可用";
+    int number = app->brightness_known ? app->brightness_level : -1;
+    int track = number;
+    char status[160];
     if (app->brightness_dragging) {
-        level = app->brightness_preview;
-        label = "预览";
+        number = track = app->brightness_preview;
+        snprintf(status, sizeof(status), "预览 %d · 松手应用", number);
     } else if (app->brightness_pending) {
-        level = app->brightness_target;
-        label = valid_brightness_level(level) ? "目标" : "读取中";
+        if (valid_brightness_level(app->brightness_target)) {
+            track = app->brightness_target;
+            snprintf(status, sizeof(status), "目标 %d · 回读中", track);
+        } else {
+            snprintf(status, sizeof(status), "读取中…");
+        }
     } else if (app->brightness_known) {
-        level = app->brightness_level;
-        label = app->brightness_failed ? "未达目标" : "亮度";
+        if (app->brightness_failed && valid_brightness_level(app->brightness_requested_level))
+            snprintf(status, sizeof(status), "目标 %d · 系统回读 %d",
+                     app->brightness_requested_level, number);
+        else
+            snprintf(status, sizeof(status), app->brightness_failed ? "系统回读 %d" : "已应用 %d", number);
+    } else {
+        snprintf(status, sizeof(status), "%s", app->options.mode == RUN_MODE_NORMAL ?
+            "无法读取本机亮度\n可用 Kindle 快捷设置调节" : "无法读取本机亮度");
     }
-    app->brightness_display = level;
-    char markup[128];
-    if (valid_brightness_level(level))
-        snprintf(markup, sizeof(markup), "%s <span size='x-large' weight='bold'>%d/%d</span>",
-                 label, level, FRONTLIGHT_MAX_LEVEL);
+    app->brightness_display = track;
+    char markup[64];
+    if (valid_brightness_level(number))
+        snprintf(markup, sizeof(markup), app->brightness_dragging ? "<u>%d / %d</u>" : "%d / %d",
+                 number, FRONTLIGHT_MAX_LEVEL);
     else
-        snprintf(markup, sizeof(markup), "<span size='large' weight='bold'>%s</span>", label);
+        snprintf(markup, sizeof(markup), "<span foreground='#999999'>—</span>");
     api.gtk_label_set_markup(app->brightness_label, markup);
+    api.gtk_label_set_text(app->brightness_status, status);
     api.gtk_widget_queue_draw(app->brightness_track);
     bool adjustable = app->brightness_known && !app->brightness_dragging &&
                       valid_brightness_level(app->brightness_target);
@@ -2003,6 +2484,7 @@ static void show_brightness(App *app)
     app->brightness_known = false;
     app->brightness_failed = false;
     app->brightness_target = -1;
+    app->brightness_requested_level = -1;
     if (!app->frontlight) app->frontlight = frontlight_async_new();
     app->brightness_latest_token = next_brightness_token(app);
     app->brightness_request_kind = BRIGHTNESS_READ;
@@ -2010,8 +2492,6 @@ static void show_brightness(App *app)
         frontlight_async_read(app->frontlight, app->brightness_latest_token);
     render_brightness(app);
     api.gtk_widget_hide(app->menu);
-    if (app->menu_refresh_box) api.gtk_widget_hide(app->menu_refresh_box);
-    if (app->battery_badge) api.gtk_widget_hide(app->battery_badge);
     api.gtk_widget_show_all(app->brightness_panel);
     raise_widget_window(app->brightness_panel);
     log_event(app, "brightness opened");
@@ -2057,6 +2537,7 @@ static void poll_brightness(App *app)
 static void queue_brightness(App *app, int target, int direction)
 {
     if (!app->brightness_open || !app->frontlight || !valid_brightness_level(target)) return;
+    app->brightness_requested_level = target;
     unsigned int token = next_brightness_token(app);
     int queued = direction ? frontlight_async_step(app->frontlight, direction, token) :
                              frontlight_async_set(app->frontlight, target, token);
@@ -2115,7 +2596,7 @@ static int brightness_track_position(App *app, double x)
 {
     Allocation allocation = {0};
     api.gtk_widget_get_allocation(app->brightness_track, &allocation);
-    return brightness_position(x, allocation.width);
+    return brightness_position(x, allocation.width, app->viewport_width);
 }
 
 static Bool on_brightness_press(Widget *widget, ButtonEvent *event, void *data)
@@ -2173,6 +2654,311 @@ static Bool on_brightness_grab_broken(Widget *widget, Event *event, void *data)
         if (app->brightness_open) render_brightness(app);
     }
     return 0;
+}
+
+static void place_brightness_widget(App *app, Widget *widget, int x, int y,
+                                    int width, int height)
+{
+    api.gtk_widget_set_size_request(widget, width, height);
+    api.gtk_fixed_move(app->brightness_layout, widget, x, y);
+}
+
+static void size_brightness_layout(App *app, int width)
+{
+    if (!app->brightness_layout) return;
+    BrightnessGeometry g = brightness_geometry(width);
+    int button_font = ui_px(width, 38, 20);
+    int title_font = ui_px(width, 48, 20);
+    int status_font = ui_px(width, 30, 16);
+    int padding = ui_px(width, 32, 1);
+
+    style_button(app->brightness_back, button_font, false, 0, 255, 0);
+    style_button(app->brightness_minus, title_font, true, 0, 255, g.stroke);
+    style_button(app->brightness_plus, title_font, true, 0, 255, g.stroke);
+    style_button(app->brightness_exit, button_font, false, 0, 255, g.stroke);
+    style_label(app->brightness_title, title_font, true, 0);
+    style_label(app->brightness_label, ui_px(width, 112, 1), true, 0);
+    style_label(app->brightness_status, status_font, false, 85);
+    style_label(app->brightness_track, status_font, false, 85);
+
+    Requisition back = ui_measure_text(api.gtk_bin_get_child(app->brightness_back), "‹ 返回", g.back_width);
+    Requisition title = ui_measure_text(app->brightness_title, "亮度", 0);
+    Requisition number = ui_measure_text(app->brightness_label, "24 / 24", width - 2 * g.margin);
+    Requisition status = ui_measure_text(app->brightness_status,
+        "无法读取本机亮度\n可用 Kindle 快捷设置调节", width - 2 * g.margin);
+    Requisition minus = ui_measure_text(api.gtk_bin_get_child(app->brightness_minus), "−", 0);
+    Requisition plus = ui_measure_text(api.gtk_bin_get_child(app->brightness_plus), "＋", 0);
+    Requisition exit = ui_measure_text(api.gtk_bin_get_child(app->brightness_exit), "退出阅读", 0);
+    Requisition tick = ui_measure_text(app->brightness_track, "24", 0);
+
+    g.header = larger(g.header, larger(back.height, title.height) + padding);
+    g.value = larger(g.value, number.height);
+    g.status = larger(g.status, status.height);
+    g.side = larger(g.side, larger(minus.height, plus.height) + padding);
+    g.row = larger(g.row, g.side + padding);
+    g.row = larger(g.row, ui_px(width, 116, 1) + tick.height);
+    g.exit_face_width = larger(g.exit_face_width, exit.width + ui_px(width, 64, 1));
+    if (g.exit_face_width > width - g.margin) g.exit_face_width = width - g.margin;
+    g.exit_face_height = larger(g.exit_face_height, exit.height + padding);
+    g.footer = larger(g.footer, g.exit_face_height + ui_px(width, 24, 1));
+    finish_brightness_geometry(&g, width);
+
+    api.gtk_widget_set_size_request(app->brightness_panel, width, g.panel);
+    int number_width = width - 2 * g.margin;
+    place_brightness_widget(app, app->brightness_back, 0, 0, g.back_width, g.header);
+    place_brightness_widget(app, app->brightness_title, g.back_width, 0,
+                            width - 2 * g.back_width, g.header);
+    place_brightness_widget(app, app->brightness_label, g.margin, g.header,
+                            number_width, g.value);
+    place_brightness_widget(app, app->brightness_status, g.margin, g.header + g.value,
+                            number_width, g.status);
+    int button_y = g.slider_y + (g.row - g.side) / 2;
+    place_brightness_widget(app, app->brightness_minus, g.margin, button_y, g.side, g.side);
+    place_brightness_widget(app, app->brightness_plus, width - g.margin - g.side,
+                            button_y, g.side, g.side);
+    place_brightness_widget(app, app->brightness_track, g.slider_x, g.slider_y,
+                            g.slider_width, g.row);
+    place_brightness_widget(app, app->brightness_exit, g.exit_x, g.footer_y,
+                            g.exit_width, g.footer);
+    int top_inset = (g.footer - g.exit_face_height) / 2;
+    set_button_frame_insets(app->brightness_exit, 0, top_inset, g.margin,
+                            g.footer - g.exit_face_height - top_inset);
+    place_brightness_widget(app, app->brightness_header_rule, 0, g.header - g.stroke,
+                            width, g.stroke);
+    place_brightness_widget(app, app->brightness_footer_rule, 0, g.footer_y - g.stroke,
+                            width, g.stroke);
+    place_brightness_widget(app, app->brightness_bottom_rule, 0, g.panel - g.heavy,
+                            width, g.heavy);
+
+    BrightnessTrack track = brightness_track_geometry(width, g.slider_width, g.row);
+    char geometry[384];
+    snprintf(geometry, sizeof(geometry),
+        "brightness geometry panel=%d header=%d value=%d status=%d slider_x=%d slider_y=%d slider_w=%d slider_h=%d minus_x=%d minus_y=%d side=%d plus_x=%d footer_y=%d exit_x=%d exit_w=%d",
+        g.panel, g.header, g.value, g.status, g.slider_x, g.slider_y, g.slider_width, g.row,
+        g.margin, button_y, g.side, width - g.margin - g.side, g.footer_y, g.exit_x, g.exit_width);
+    log_event(app, geometry);
+    snprintf(geometry, sizeof(geometry),
+        "brightness track geometry track_x=%d track_w=%d line_y=%d stroke=%d fill=%d thumb_w=%d thumb_h=%d tick_y=%d minor_tick=%d major_tick=%d label_y=%d",
+        track.x, track.width, track.center_y, track.stroke, track.fill, track.thumb_width,
+        track.thumb_height, track.tick_y, track.minor_tick, track.major_tick, track.label_y);
+    log_event(app, geometry);
+}
+
+static bool build_brightness_panel(App *app)
+{
+    app->brightness_panel = api.gtk_event_box_new();
+    app->brightness_layout = api.gtk_fixed_new();
+    app->brightness_title = api.gtk_label_new("亮度");
+    app->brightness_label = api.gtk_label_new("—");
+    app->brightness_status = api.gtk_label_new("读取中…");
+    app->brightness_track = api.gtk_drawing_area_new();
+    app->brightness_back = api.gtk_button_new_with_label("‹ 返回");
+    app->brightness_minus = api.gtk_button_new_with_label("−");
+    app->brightness_plus = api.gtk_button_new_with_label("＋");
+    app->brightness_exit = api.gtk_button_new_with_label("退出阅读");
+    app->brightness_header_rule = ui_line(0);
+    app->brightness_footer_rule = ui_line(0);
+    app->brightness_bottom_rule = ui_line(0);
+    if (!app->brightness_panel || !app->brightness_layout || !app->brightness_title ||
+        !app->brightness_label || !app->brightness_status || !app->brightness_track ||
+        !app->brightness_back || !app->brightness_minus || !app->brightness_plus ||
+        !app->brightness_exit || !app->brightness_header_rule ||
+        !app->brightness_footer_rule || !app->brightness_bottom_rule) return false;
+
+    api.gtk_event_box_set_visible_window(app->brightness_panel, 1);
+    style_surface(app->brightness_panel, 255);
+    api.gtk_misc_set_alignment(app->brightness_title, 0.5, 0.5);
+    api.gtk_misc_set_alignment(app->brightness_label, 0.5, 0.5);
+    api.gtk_misc_set_alignment(app->brightness_status, 0.5, 0.5);
+    api.gtk_label_set_justify(app->brightness_status, 2); /* GTK_JUSTIFY_CENTER */
+    api.gtk_label_set_line_wrap(app->brightness_status, 1);
+    api.gtk_container_add(app->brightness_panel, app->brightness_layout);
+    api.gtk_layout_put(app->layout, app->brightness_panel, 0, 0);
+    Widget *const widgets[] = {
+        app->brightness_title, app->brightness_label, app->brightness_status,
+        app->brightness_track, app->brightness_back, app->brightness_minus,
+        app->brightness_plus, app->brightness_exit, app->brightness_header_rule,
+        app->brightness_footer_rule, app->brightness_bottom_rule
+    };
+    for (size_t i = 0; i < sizeof(widgets) / sizeof(widgets[0]); ++i)
+        api.gtk_fixed_put(app->brightness_layout, widgets[i], 0, 0);
+
+    api.gtk_widget_add_events(app->brightness_track, GDK_BUTTON_PRESS_MASK |
+                              GDK_BUTTON_RELEASE_MASK | GDK_POINTER_MOTION_MASK);
+    Widget *const buttons[] = {
+        app->brightness_back, app->brightness_minus, app->brightness_plus, app->brightness_exit
+    };
+    for (size_t i = 0; i < sizeof(buttons) / sizeof(buttons[0]); ++i) {
+        CONNECT(buttons[i], "button-press-event", on_menu_press, app);
+        CONNECT(buttons[i], "clicked", on_brightness_action, app);
+    }
+    CONNECT(app->brightness_track, "expose-event", on_brightness_expose, app);
+    CONNECT(app->brightness_track, "button-press-event", on_brightness_press, app);
+    CONNECT(app->brightness_track, "motion-notify-event", on_brightness_motion, app);
+    CONNECT(app->brightness_track, "button-release-event", on_brightness_release, app);
+    CONNECT(app->brightness_track, "grab-broken-event", on_brightness_grab_broken, app);
+    return true;
+}
+
+/* The error body scrolls independently from the fixed, right-aligned exit.
+ * A narrow or enlarged text layout never pushes the exit below the screen. */
+static void size_error_layout(App *app, int width, int height)
+{
+    if (!app->error_body_alignment || width <= 0 || height <= 0 ||
+        (app->error_width == width && app->error_height == height)) return;
+    app->error_width = width;
+    app->error_height = height;
+
+    int margin = ui_px(width, 96, 1);
+    int body_width = width - 2 * margin;
+    int stroke = ui_px(width, 2, 1);
+    int padding = ui_px(width, 32, 1);
+    int title_gap = ui_px(width, 16, 1);
+    int rule_height = ui_px(width, 4, 2);
+    int info_gap = ui_px(width, 32, 1);
+    int note_top = ui_px(width, 24, 1);
+    int note_indent = ui_px(width, 24, 1);
+    int note_bottom = ui_px(width, 48, 1);
+    int buttons_gap = ui_px(width, 24, 1);
+    int top = (height * 22 + 50) / 100;
+    int exit_width = ui_px(width, 320, 48);
+    int font_button = ui_px(width, 38, 20);
+
+    style_label(app->error_title, ui_px(width, 48, 20), true, 0);
+    style_label(app->error_info, ui_px(width, 34, 16), false, 0);
+    style_label(app->error_note, ui_px(width, 30, 16), false, 85);
+    style_button(app->error_retry, font_button, false, 255, 0, 0);
+    style_button(app->error_compat, font_button, false, 0, 255, stroke);
+    style_button(app->error_exit, font_button, false, 0, 255, stroke);
+
+    Requisition title = ui_measure_text(app->error_title, "页面没有打开", body_width);
+    Requisition info = ui_measure_text(app->error_info, "微信读书未能载入。", body_width);
+    Requisition note = ui_measure_text(app->error_note,
+        "请确认 Wi-Fi 已连接、信号稳定后重试", body_width - stroke - note_indent);
+    Requisition retry = ui_measure_text(api.gtk_bin_get_child(app->error_retry), "重试", body_width);
+    Requisition compat = ui_measure_text(api.gtk_bin_get_child(app->error_compat),
+        "使用系统兼容窗口", body_width);
+    Requisition exit = ui_measure_text(api.gtk_bin_get_child(app->error_exit), "退出阅读", exit_width);
+
+    int title_height = larger(ui_px(width, 60, 1), title.height);
+    int info_height = larger(ui_px(width, 55, 1), info.height);
+    int note_height = larger(ui_px(width, 48, 1), note.height);
+    int retry_height = larger(ui_px(width, ERROR_BUTTON_HEIGHT, 48), retry.height + padding);
+    int compat_height = larger(ui_px(width, ERROR_BUTTON_HEIGHT, 48), compat.height + padding);
+    int exit_height = larger(ui_px(width, 112, 48), exit.height + padding);
+    exit_width = larger(exit_width, exit.width + ui_px(width, 64, 1));
+    if (exit_width > body_width) exit_width = body_width;
+
+    api.gtk_alignment_set_padding(app->error_body_alignment, 0, 0, margin, margin);
+    api.gtk_alignment_set_padding(app->error_footer_alignment, 0, margin, margin, margin);
+    api.gtk_widget_set_size_request(app->error_top_space, -1, top);
+    api.gtk_widget_set_size_request(app->error_title, -1, title_height);
+    api.gtk_widget_set_size_request(app->error_title_gap, -1, title_gap);
+    api.gtk_widget_set_size_request(app->error_rule, ui_px(width, 96, 1), rule_height);
+    api.gtk_widget_set_size_request(app->error_info_gap, -1, info_gap);
+    api.gtk_widget_set_size_request(app->error_info, -1, info_height);
+    api.gtk_widget_set_size_request(app->error_note_top_gap, -1, note_top);
+    api.gtk_widget_set_size_request(app->error_note_line, stroke, note_height);
+    api.gtk_widget_set_size_request(app->error_note_gap, note_indent, 1);
+    api.gtk_widget_set_size_request(app->error_note, -1, note_height);
+    api.gtk_widget_set_size_request(app->error_note_bottom_gap, -1, note_bottom);
+    api.gtk_widget_set_size_request(app->error_retry, -1, retry_height);
+    api.gtk_widget_set_size_request(app->error_buttons_gap, -1, buttons_gap);
+    api.gtk_widget_set_size_request(app->error_compat, -1, compat_height);
+    api.gtk_widget_set_size_request(app->error_bottom_space, -1, ui_px(width, 160, 1));
+    api.gtk_widget_set_size_request(app->error_exit, exit_width, exit_height);
+
+    int retry_y = top + title_height + title_gap + rule_height + info_gap + info_height +
+                  note_top + note_height + note_bottom;
+    char geometry[384];
+    snprintf(geometry, sizeof(geometry),
+        "error geometry margin=%d top=%d body_w=%d retry_y=%d retry_h=%d compat_y=%d compat_h=%d exit_x=%d exit_y=%d exit_w=%d exit_h=%d",
+        margin, top, body_width, retry_y, retry_height, retry_y + retry_height + buttons_gap,
+        compat_height, width - margin - exit_width, height - margin - exit_height,
+        exit_width, exit_height);
+    log_event(app, geometry);
+}
+
+static void on_error_size(Widget *widget, Allocation *allocation, void *data)
+{
+    (void)widget;
+    size_error_layout(data, allocation->width, allocation->height);
+}
+
+static bool build_error_panel(App *app, int width, int height)
+{
+    Widget *root = api.gtk_vbox_new(0, 0);
+    Widget *scroll = api.gtk_scrolled_window_new(NULL, NULL);
+    Widget *body = api.gtk_vbox_new(0, 0);
+    Widget *rule_alignment = api.gtk_alignment_new(0, 0, 0, 0);
+    Widget *note_row = api.gtk_hbox_new(0, 0);
+    app->error_body_alignment = api.gtk_alignment_new(0, 0, 1, 0);
+    app->error_footer_alignment = api.gtk_alignment_new(1, 0, 0, 0);
+    app->error_top_space = ui_line(255);
+    app->error_title = api.gtk_label_new("页面没有打开");
+    app->error_rule = ui_line(0);
+    app->error_info = api.gtk_label_new("微信读书未能载入。");
+    app->error_note = api.gtk_label_new("请确认 Wi-Fi 已连接、信号稳定后重试");
+    app->error_note_line = ui_line(0);
+    app->error_note_gap = ui_line(255);
+    app->error_title_gap = ui_line(255);
+    app->error_info_gap = ui_line(255);
+    app->error_note_top_gap = ui_line(255);
+    app->error_note_bottom_gap = ui_line(255);
+    app->error_buttons_gap = ui_line(255);
+    app->error_bottom_space = ui_line(255);
+    app->error_retry = api.gtk_button_new_with_label("重试");
+    app->error_compat = api.gtk_button_new_with_label("使用系统兼容窗口");
+    app->error_exit = api.gtk_button_new_with_label("退出阅读");
+    Widget *const required[] = {root, scroll, body, rule_alignment, note_row,
+        app->error_body_alignment, app->error_footer_alignment, app->error_top_space,
+        app->error_title, app->error_rule, app->error_info, app->error_note, app->error_note_line,
+        app->error_note_gap, app->error_title_gap, app->error_info_gap, app->error_note_top_gap,
+        app->error_note_bottom_gap, app->error_buttons_gap, app->error_bottom_space,
+        app->error_retry, app->error_compat, app->error_exit};
+    for (size_t i = 0; i < sizeof(required) / sizeof(required[0]); ++i)
+        if (!required[i]) return false;
+
+    api.gtk_event_box_set_visible_window(app->error_panel, 1);
+    style_surface(app->error_panel, 255);
+    style_surface(scroll, 255);
+    api.gtk_container_add(app->error_panel, root);
+    api.gtk_box_pack_start(app->content_box, app->error_panel, 1, 1, 0);
+    api.gtk_box_pack_start(root, scroll, 1, 1, 0);
+    api.gtk_box_pack_start(root, app->error_footer_alignment, 0, 1, 0);
+    enum { POLICY_AUTOMATIC = 1, POLICY_NEVER = 2 };
+    api.gtk_scrolled_window_set_policy(scroll, POLICY_NEVER, POLICY_AUTOMATIC);
+    api.gtk_scrolled_window_set_shadow_type(scroll, 0); /* GTK_SHADOW_NONE */
+    api.gtk_scrolled_window_add_with_viewport(scroll, app->error_body_alignment);
+    Widget *viewport = api.gtk_bin_get_child(scroll);
+    if (viewport) {
+        api.gtk_viewport_set_shadow_type(viewport, 0);
+        style_surface(viewport, 255);
+    }
+    api.gtk_container_add(app->error_body_alignment, body);
+    api.gtk_container_add(rule_alignment, app->error_rule);
+    api.gtk_container_add(app->error_footer_alignment, app->error_exit);
+
+    Widget *const labels[] = {app->error_title, app->error_info, app->error_note};
+    for (size_t i = 0; i < sizeof(labels) / sizeof(labels[0]); ++i) {
+        api.gtk_misc_set_alignment(labels[i], 0, 0.5);
+        api.gtk_label_set_line_wrap(labels[i], 1);
+    }
+    api.gtk_box_pack_start(note_row, app->error_note_line, 0, 1, 0);
+    api.gtk_box_pack_start(note_row, app->error_note_gap, 0, 1, 0);
+    api.gtk_box_pack_start(note_row, app->error_note, 1, 1, 0);
+    Widget *const sections[] = {app->error_top_space, app->error_title, app->error_title_gap,
+        rule_alignment, app->error_info_gap, app->error_info, app->error_note_top_gap,
+        note_row, app->error_note_bottom_gap, app->error_retry, app->error_buttons_gap,
+        app->error_compat, app->error_bottom_space};
+    for (size_t i = 0; i < sizeof(sections) / sizeof(sections[0]); ++i)
+        api.gtk_box_pack_start(body, sections[i], 0, 1, 0);
+    CONNECT(app->error_retry, "clicked", on_error_action, app);
+    CONNECT(app->error_compat, "clicked", on_error_action, app);
+    CONNECT(app->error_exit, "clicked", on_error_action, app);
+    size_error_layout(app, width, height);
+    CONNECT(app->error_panel, "size-allocate", on_error_size, app);
+    return true;
 }
 
 static void on_menu_action(Widget *button, void *data)
@@ -2574,9 +3360,6 @@ static Bool poll_signals(void *data)
     return 1;
 }
 
-#define CONNECT(object, signal, callback, data) \
-    api.g_signal_connect_data((object), (signal), (Callback)(callback), (data), NULL, 0)
-
 static bool validate_webkit_signals(void)
 {
     const char *const names[] = {
@@ -2605,22 +3388,26 @@ static void size_reader_layout(App *app, int width, int height)
         (app->viewport_width == width && app->viewport_height == height)) return;
     app->viewport_width = width;
     app->viewport_height = height;
-    int handle_width = width < HANDLE_WIDTH ? width : HANDLE_WIDTH;
+    int handle_width = ui_px(width, HANDLE_WIDTH, 48);
+    if (handle_width > width) handle_width = width;
+    int handle_height = ui_px(width, HANDLE_HEIGHT, 48);
     api.gtk_layout_set_size(app->layout, (UInt)width, (UInt)height);
     api.gtk_widget_set_size_request(app->reader_area, width, height);
     api.gtk_widget_set_size_request(app->hotspot, width, height / 5);
-    api.gtk_widget_set_size_request(app->menu, width, MENU_HEIGHT);
-    if (app->menu_refresh_box)
-        api.gtk_widget_set_size_request(app->menu_refresh_box, width / 3, REFRESH_HEIGHT);
-    position_menu_extras(app, app->menu_extras_y);
-    if (app->brightness_panel) {
-        int side_width = width / 5;
-        api.gtk_widget_set_size_request(app->brightness_panel, width, BRIGHTNESS_PANEL_HEIGHT);
-        api.gtk_widget_set_size_request(app->brightness_back, side_width, BRIGHTNESS_HEADER_HEIGHT);
-        api.gtk_widget_set_size_request(app->brightness_exit, side_width, BRIGHTNESS_HEADER_HEIGHT);
+    layout_main_menu(app);
+    size_brightness_layout(app, width);
+    if (app->menu_body) {
+        style_button(app->menu_handle, ui_px(width, 30, 16), false, 0, 255, ui_px(width, 2, 1));
+        set_button_border_edges(app->menu_handle, UI_BORDER_LEFT | UI_BORDER_BOTTOM);
+        Requisition handle_text = ui_measure_text(api.gtk_bin_get_child(app->menu_handle), "菜单", 0);
+        handle_height = menu_max(handle_height, handle_text.height + 2 * ui_px(width, 16, 8));
     }
-    api.gtk_widget_set_size_request(app->handle_box, handle_width, HANDLE_HEIGHT);
+    api.gtk_widget_set_size_request(app->handle_box, handle_width, handle_height);
     api.gtk_layout_move(app->layout, app->handle_box, width - handle_width, 0);
+    char message[96];
+    snprintf(message, sizeof(message), "menu handle x=%d y=0 width=%d height=%d", width - handle_width,
+             handle_width, handle_height);
+    log_event(app, message);
 }
 
 static void on_layout_size(Widget *widget, Allocation *allocation, void *data)
@@ -2638,19 +3425,18 @@ static bool build_window(App *app)
     app->window = api.gtk_window_new(GTK_WINDOW_TOPLEVEL);
     app->content_box = api.gtk_vbox_new(0, 0);
     app->layout = api.gtk_layout_new(NULL, NULL);
-    app->error_panel = api.gtk_vbox_new(0, 12);
+    app->error_panel = api.gtk_event_box_new();
     app->menu = api.gtk_event_box_new();
+    app->menu_body = api.gtk_fixed_new();
     app->menu_refresh = api.gtk_button_new_with_label("刷新本页");
-    app->menu_refresh_box = api.gtk_event_box_new();
     app->handle_box = api.gtk_event_box_new();
-    app->menu_handle = api.gtk_button_new_with_label("菜单 / 退出");
+    app->menu_handle = api.gtk_button_new_with_label("菜单");
     app->hotspot = api.gtk_event_box_new();
     app->reader_area = api.gtk_event_box_new();
-    Widget *menu_row = api.gtk_hbox_new(1, 0);
     if (!app->window || !app->content_box || !app->layout || !app->error_panel ||
-        !app->menu || !app->menu_refresh || !app->menu_refresh_box ||
+        !app->menu || !app->menu_body || !app->menu_refresh ||
         !app->handle_box || !app->menu_handle || !app->hotspot ||
-        !app->reader_area || !menu_row) return false;
+        !app->reader_area) return false;
 
     api.gtk_window_set_title(app->window, APP_TITLE_WT_OFF);
     api.gtk_window_set_decorated(app->window, 0);
@@ -2678,16 +3464,18 @@ static bool build_window(App *app)
     CONNECT(app->hotspot, "grab-broken-event", on_hotspot_grab_broken, app);
 
     api.gtk_event_box_set_visible_window(app->menu, 1);
-    api.gtk_container_add(app->menu, menu_row);
+    style_surface(app->menu, 255);
+    api.gtk_container_add(app->menu, app->menu_body);
     api.gtk_layout_put(app->layout, app->menu, 0, 0);
-    CONNECT(app->menu, "size-allocate", on_menu_size, app);
+    api.gtk_widget_add_events(app->menu, GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK);
+    CONNECT(app->menu, "button-press-event", on_menu_panel_pointer, app);
+    CONNECT(app->menu, "button-release-event", on_menu_panel_pointer, app);
 
     const char *const labels[] = {"收起", "书架", "目录", "隐藏底栏", "亮度", "退出阅读"};
     for (size_t i = 0; i < sizeof(labels) / sizeof(labels[0]); ++i) {
         Widget *button = api.gtk_button_new_with_label(labels[i]);
         if (!button) return false;
-        api.gtk_widget_set_size_request(button, -1, MENU_HEIGHT);
-        api.gtk_box_pack_start(menu_row, button, 1, 1, 0);
+        api.gtk_fixed_put(app->menu_body, button, 0, 0);
         if (i == 0) app->menu_close = button;
         else if (i == 4) app->menu_brightness = button;
         else if (i == 5) app->menu_exit = button;
@@ -2696,71 +3484,28 @@ static bool build_window(App *app)
         CONNECT(button, "clicked", on_menu_action, app);
     }
 
-    api.gtk_event_box_set_visible_window(app->menu_refresh_box, 1);
-    api.gtk_container_add(app->menu_refresh_box, app->menu_refresh);
-    api.gtk_layout_put(app->layout, app->menu_refresh_box, 0, MENU_HEIGHT);
+    api.gtk_fixed_put(app->menu_body, app->menu_refresh, 0, 0);
     CONNECT(app->menu_refresh, "button-press-event", on_menu_press, app);
     CONNECT(app->menu_refresh, "clicked", on_menu_action, app);
 
-    app->battery_badge = api.gtk_event_box_new();
-    app->battery_label = api.gtk_label_new("电量未知");
-    if (!app->battery_badge || !app->battery_label) return false;
-    api.gtk_event_box_set_visible_window(app->battery_badge, 1);
-    api.gtk_misc_set_padding(app->battery_label, BATTERY_BADGE_PAD_X, BATTERY_BADGE_PAD_Y);
-    api.gtk_container_add(app->battery_badge, app->battery_label);
-    api.gtk_widget_show(app->battery_label);
-    api.gtk_widget_add_events(app->battery_badge, GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK);
-    api.gtk_layout_put(app->layout, app->battery_badge, 0, MENU_HEIGHT);
-    CONNECT(app->battery_badge, "size-allocate", on_battery_badge_size, app);
-    /* The status chip has no page action. A touch there dismisses the menu
-     * just like a touch elsewhere outside the main button row. */
-    CONNECT(app->battery_badge, "button-press-event", on_reader_area_press, app);
-    CONNECT(app->battery_badge, "button-release-event", on_reader_area_release, app);
-
-    app->brightness_panel = api.gtk_event_box_new();
-    Widget *brightness_box = api.gtk_vbox_new(0, 0);
-    Widget *brightness_header = api.gtk_hbox_new(0, 0);
-    Widget *brightness_steps = api.gtk_hbox_new(1, 0);
-    app->brightness_label = api.gtk_label_new("读取中");
-    app->brightness_track = api.gtk_drawing_area_new();
-    app->brightness_back = api.gtk_button_new_with_label("返回");
-    app->brightness_minus = api.gtk_button_new_with_label("−  减一档");
-    app->brightness_plus = api.gtk_button_new_with_label("＋  加一档");
-    app->brightness_exit = api.gtk_button_new_with_label("退出阅读");
-    if (!app->brightness_panel || !brightness_box || !brightness_header ||
-        !brightness_steps || !app->brightness_label || !app->brightness_track ||
-        !app->brightness_back || !app->brightness_minus || !app->brightness_plus ||
-        !app->brightness_exit) return false;
-    api.gtk_event_box_set_visible_window(app->brightness_panel, 1);
-    api.gtk_container_add(app->brightness_panel, brightness_box);
-    api.gtk_layout_put(app->layout, app->brightness_panel, 0, 0);
-    api.gtk_widget_set_size_request(brightness_header, -1, BRIGHTNESS_HEADER_HEIGHT);
-    api.gtk_widget_set_size_request(app->brightness_track, -1, BRIGHTNESS_TRACK_HEIGHT);
-    api.gtk_widget_set_size_request(brightness_steps, -1, BRIGHTNESS_STEP_HEIGHT);
-    api.gtk_box_pack_start(brightness_box, brightness_header, 0, 1, 0);
-    api.gtk_box_pack_start(brightness_box, app->brightness_track, 1, 1, 0);
-    api.gtk_box_pack_start(brightness_box, brightness_steps, 0, 1, 0);
-    api.gtk_box_pack_start(brightness_header, app->brightness_back, 0, 1, 0);
-    api.gtk_box_pack_start(brightness_header, app->brightness_label, 1, 1, 0);
-    api.gtk_box_pack_start(brightness_header, app->brightness_exit, 0, 1, 0);
-    api.gtk_box_pack_start(brightness_steps, app->brightness_minus, 1, 1, 0);
-    api.gtk_box_pack_start(brightness_steps, app->brightness_plus, 1, 1, 0);
-    api.gtk_widget_add_events(app->brightness_track, GDK_BUTTON_PRESS_MASK |
-                              GDK_BUTTON_RELEASE_MASK | GDK_POINTER_MOTION_MASK);
-    Widget *const brightness_buttons[] = {
-        app->brightness_back, app->brightness_minus, app->brightness_plus, app->brightness_exit
-    };
-    for (size_t i = 0; i < sizeof(brightness_buttons) / sizeof(brightness_buttons[0]); ++i) {
-        CONNECT(brightness_buttons[i], "button-press-event", on_menu_press, app);
-        CONNECT(brightness_buttons[i], "clicked", on_brightness_action, app);
+    app->battery_label = api.gtk_label_new("电量 —");
+    app->battery_icon = api.gtk_drawing_area_new();
+    app->battery_percent = -1;
+    if (!app->battery_label || !app->battery_icon) return false;
+    api.gtk_misc_set_alignment(app->battery_label, 1.0f, 0.5f);
+    api.gtk_fixed_put(app->menu_body, app->battery_label, 0, 0);
+    api.gtk_fixed_put(app->menu_body, app->battery_icon, 0, 0);
+    CONNECT(app->battery_icon, "expose-event", on_battery_expose, app);
+    for (int i = 0; i < 7; ++i) {
+        app->menu_lines[i] = ui_line(0);
+        if (!app->menu_lines[i]) return false;
+        api.gtk_fixed_put(app->menu_body, app->menu_lines[i], 0, 0);
     }
-    CONNECT(app->brightness_track, "expose-event", on_brightness_expose, app);
-    CONNECT(app->brightness_track, "button-press-event", on_brightness_press, app);
-    CONNECT(app->brightness_track, "motion-notify-event", on_brightness_motion, app);
-    CONNECT(app->brightness_track, "button-release-event", on_brightness_release, app);
-    CONNECT(app->brightness_track, "grab-broken-event", on_brightness_grab_broken, app);
+
+    if (!build_brightness_panel(app)) return false;
 
     api.gtk_event_box_set_visible_window(app->handle_box, 1);
+    style_surface(app->handle_box, 255);
     api.gtk_container_add(app->handle_box, app->menu_handle);
     api.gtk_layout_put(app->layout, app->handle_box, 0, 0);
     CONNECT(app->menu_handle, "button-press-event", on_menu_press, app);
@@ -2768,26 +3513,7 @@ static bool build_window(App *app)
     size_reader_layout(app, width, height);
     CONNECT(app->layout, "size-allocate", on_layout_size, app);
 
-    api.gtk_box_pack_start(app->content_box, app->error_panel, 1, 1, 0);
-    api.gtk_container_set_border_width(app->error_panel, 32);
-    Widget *error_title = api.gtk_label_new("微信读书加载失败");
-    Widget *error_info = api.gtk_label_new("请检查网络后重试，或使用系统兼容窗口。");
-    if (!error_title || !error_info) return false;
-    api.gtk_label_set_line_wrap(error_title, 1);
-    api.gtk_label_set_line_wrap(error_info, 1);
-    api.gtk_box_pack_start(app->error_panel, error_title, 0, 0, 16);
-    api.gtk_box_pack_start(app->error_panel, error_info, 0, 0, 16);
-
-    const char *const error_labels[] = {"重试", "使用系统兼容窗口", "退出阅读"};
-    for (size_t i = 0; i < sizeof(error_labels) / sizeof(error_labels[0]); ++i) {
-        Widget *button = api.gtk_button_new_with_label(error_labels[i]);
-        if (!button) return false;
-        api.gtk_widget_set_size_request(button, -1, ERROR_BUTTON_HEIGHT);
-        api.gtk_box_pack_start(app->error_panel, button, 0, 0, 0);
-        if (i == 0) app->error_retry = button;
-        else if (i == 1) app->error_compat = button;
-        CONNECT(button, "clicked", on_error_action, app);
-    }
+    if (!build_error_panel(app, width, height)) return false;
 
     CONNECT(app->view, "navigation-policy-decision-requested", on_navigation, app);
     CONNECT(app->view, "new-window-policy-decision-requested", on_new_window, app);
