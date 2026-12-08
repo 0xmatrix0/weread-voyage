@@ -294,6 +294,8 @@ class GtkGuiTest(unittest.TestCase):
                     time.sleep(0.1)
                     mask = glyph_mask(screen_region(env["DISPLAY"], x, y, width, height), width)
                     self.assertGreater(mask[0], 70, "Reference text was not visibly drawn")
+                    if value == 100:
+                        self.assertGreater(mask[0], 132, "100% did not exercise the wide glyph case")
                     references[value] = (req_width, req_height, mask)
                 finally:
                     stop_process(process)
@@ -502,6 +504,12 @@ class GtkGuiTest(unittest.TestCase):
                                           error_x + error["margin"] + 12,
                                           error_y + error["retry_y"] + error["retry_h"] // 2) == 0,
                      "Retry button did not paint its black face", timeout=3)
+            self.assertEqual(screen_pixel(env["DISPLAY"], error_x + error["margin"] // 2,
+                                          error_y + error["top"] + 20), 0xFFFFFF,
+                             "Error page viewport margin was not painted white")
+            self.assertEqual(screen_pixel(env["DISPLAY"], error_x + error["exit_x"],
+                                          error_y + error["exit_y"] + error["exit_h"] // 2),
+                             0x000000, "Fixed exit outline was not visibly painted")
             fixture_state["fail_main"] = False
             xdotool("mousemove", str(error_x + width // 2),
                     str(error_y + error["retry_y"] + error["retry_h"] // 2), "click", "1")
@@ -766,6 +774,12 @@ class GtkGuiTest(unittest.TestCase):
                 changed = sum(a != b for a, b in zip(background, observed))
                 return changed >= len(observed) * 0.6 and sum(badge_text(observed)) > 20
             wait_for(painted, "Refresh button did not visibly cover its native button area", timeout=3)
+            g = menu_geometry()
+            margin = max(8, round(40 * width / 1080))
+            self.assertEqual(ui_pixel(margin, g["footer-y"] + g["footer-height"] // 2),
+                             0x000000, "Refresh's fine outline was not painted")
+            self.assertEqual(ui_pixel(width // 2, g["footer-y"] - 1), 0xFFFFFF,
+                             "Menu gap was enclosed by an extra horizontal rule")
             return refresh_pixels()
 
         def wait_refresh_hidden(baseline):
@@ -900,6 +914,16 @@ class GtkGuiTest(unittest.TestCase):
             return
 
         # The compact native overlay remains reachable in the login/unknown state.
+        # Its clickable region must stop at its visible left border.
+        handle = logged_geometry("menu handle")
+        nominal_handle_size = max(48, (width * 96 + 540) // 1080)
+        self.assertEqual((handle["width"], handle["height"]),
+                         (nominal_handle_size, nominal_handle_size))
+        menu_before = logs().count("menu opened")
+        click(handle["x"] - 1, handle["height"] // 2)
+        time.sleep(0.25)
+        self.assertEqual(logs().count("menu opened"), menu_before,
+                         "Compact menu intercepted a touch outside its visible handle")
         closed_badge = badge_pixels()
         status_center = max(48, round(96 * width / 1080)) // 2
         untouched_center = ui_pixel(width // 2, status_center)
@@ -1258,7 +1282,19 @@ class GtkGuiTest(unittest.TestCase):
         time.sleep(0.25)
         self.assertIsNone(process.poll(), "Repeated opener tap exited reading")
         self.assertEqual(logs().count("menu outside dismissed"), dismissals)
-        outside_close(width - 5, menu_geometry()["height"] + 10)
+        # Pressing Exit and sliding outside its touch area cancels the action.
+        g = menu_geometry()
+        before_page = records("page-")
+        xdotool("mousemove", str(offset_x + (g["exit-x"] + width) // 2),
+                str(offset_y + g["footer-y"] + g["footer-height"] // 2),
+                "mousedown", "1", "sleep", "0.15",
+                "mousemove", str(offset_x + width // 2), str(offset_y + boundary - 1),
+                "mouseup", "1")
+        time.sleep(0.25)
+        self.assertIsNone(process.poll(), "Dragging off Exit exited reading")
+        self.assertEqual(records("page-"), before_page)
+        self.assertEqual(logs().count("menu outside dismissed"), dismissals)
+        outside_close(width - 5, g["height"] + 10)
         wait_reader()
 
         # Long presses and drags in the hot zone belong to the website's interactions.
