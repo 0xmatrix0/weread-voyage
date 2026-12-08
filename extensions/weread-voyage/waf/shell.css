@@ -215,8 +215,8 @@ button[disabled], button.primary[disabled] {
     display: inline-block;
     -webkit-box-sizing: border-box;
     box-sizing: border-box;
-    min-width: 160px;
-    min-width: 16rem;
+    width: 180px;
+    width: 18rem;
     min-height: 72px;
     min-height: 7.2rem;
     padding: 10px 8px;
@@ -224,6 +224,11 @@ button[disabled], button.primary[disabled] {
     border: 2px solid #000;
     border-width: 0.2rem;
     vertical-align: middle;
+}
+
+.header-exit-word {
+    display: inline-block;
+    white-space: nowrap;
 }
 
 .header-button:active .header-exit-label {

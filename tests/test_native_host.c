@@ -833,6 +833,10 @@ static void test_battery_menu(void)
 
 static void test_menu_geometry(void)
 {
+    assert(ui_px(1080, HANDLE_WIDTH, 48) == 96);
+    assert(ui_px(1080, HANDLE_HEIGHT, 48) == 96);
+    assert(ui_px(600, HANDLE_WIDTH, 48) == 53);
+    assert(ui_px(400, HANDLE_WIDTH, 48) == 48);
     const int dimensions[][3] = {{1080, 1440, 412}, {800, 1003, 292}, {600, 900, 248}};
     for (size_t i = 0; i < sizeof(dimensions) / sizeof(dimensions[0]); ++i) {
         int width = dimensions[i][0], height = dimensions[i][1];

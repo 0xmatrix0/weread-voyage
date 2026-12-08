@@ -43,7 +43,7 @@
 #define BRIGHTNESS_FOOTER_HEIGHT 112
 #define BRIGHTNESS_BOTTOM_HEIGHT 4
 #define BRIGHTNESS_PANEL_HEIGHT 612
-#define HANDLE_WIDTH 144
+#define HANDLE_WIDTH 96
 #define HANDLE_HEIGHT 96
 #define HOTSPOT_HOLD_MS 450
 #define HOTSPOT_DRAG_PIXELS 18
@@ -960,7 +960,7 @@ typedef struct {
     int error_height;
     Widget *menu;
     Widget *menu_body;
-    Widget *menu_lines[7];
+    Widget *menu_lines[6];
     Widget *menu_refresh;
     Widget *battery_label;
     Widget *battery_icon;
@@ -1790,7 +1790,7 @@ static void layout_main_menu(App *app)
     }
     for (int i = 0; i < 4; ++i) style_button(actions[i], font, false, 0, 255, 0);
     style_button(app->menu_close, font, false, 0, 255, 0);
-    style_button(app->menu_refresh, font, false, 0, 255, 0);
+    style_button(app->menu_refresh, font, false, 0, 255, ui_px(width, 1, 1));
     style_button(app->menu_exit, font, false, 0, 255, border);
     style_label(app->battery_label, note_font, false, 85);
 
@@ -1815,8 +1815,9 @@ static void layout_main_menu(App *app)
     Requisition exit = ui_measure_text(exit_label, "退出阅读", 0);
     int frame_width = menu_exit_frame_width(width, exit.width);
     exit = ui_measure_text(exit_label, "退出阅读", frame_width - 2 * padding);
+    int refresh_margin = ui_px(width, 40, 8);
     Requisition refresh = ui_measure_text(api.gtk_bin_get_child(app->menu_refresh),
-        "刷新本页", ui_px(width, 360, 48) - 2 * padding);
+        "刷新本页", ui_px(width, 360, 48) - 2 * (padding + refresh_margin));
     geometry = main_menu_geometry(width, height, columns, menu_max(close.height, battery.height),
         action_height, menu_max(exit.height, refresh.height), frame_width,
         menu_max(battery.width, 1), menu_max(battery.height, note_font));
@@ -1827,6 +1828,8 @@ static void layout_main_menu(App *app)
     place_menu_child(app, app->menu_refresh, geometry.refresh);
     place_menu_child(app, app->menu_exit, geometry.exit);
     int exit_padding = (geometry.footer_height - geometry.exit_frame_height) / 2;
+    set_button_frame_insets(app->menu_refresh, refresh_margin, exit_padding, refresh_margin,
+        geometry.footer_height - geometry.exit_frame_height - exit_padding);
     set_button_frame_insets(app->menu_exit, 0, exit_padding, geometry.exit.width - frame_width,
         geometry.footer_height - geometry.exit_frame_height - exit_padding);
     place_menu_child(app, app->battery_label, geometry.battery);
@@ -1846,8 +1849,7 @@ static void layout_main_menu(App *app)
         place_menu_child(app, app->menu_lines[3], (Allocation){width / 2, row_y + row + inset, border, row - 2 * inset});
     }
     place_menu_child(app, app->menu_lines[4], (Allocation){0, row_y + geometry.main_height - border, width, border});
-    place_menu_child(app, app->menu_lines[5], (Allocation){0, geometry.footer_y - border, width, border});
-    place_menu_child(app, app->menu_lines[6], (Allocation){0, geometry.footer_y + geometry.footer_height,
+    place_menu_child(app, app->menu_lines[5], (Allocation){0, geometry.footer_y + geometry.footer_height,
         width, ui_px(width, 4, 2)});
 
     char message[224];
@@ -2771,7 +2773,8 @@ static bool build_brightness_panel(App *app)
     api.gtk_misc_set_alignment(app->brightness_label, 0.5, 0.5);
     api.gtk_misc_set_alignment(app->brightness_status, 0.5, 0.5);
     api.gtk_label_set_justify(app->brightness_status, 2); /* GTK_JUSTIFY_CENTER */
-    api.gtk_label_set_line_wrap(app->brightness_status, 1);
+    /* The status fits the supported widths and uses explicit newlines when
+     * needed. GTK2 wrapped labels otherwise claim a left-aligned full line. */
     api.gtk_container_add(app->brightness_panel, app->brightness_layout);
     api.gtk_layout_put(app->layout, app->brightness_panel, 0, 0);
     Widget *const widgets[] = {
@@ -3397,9 +3400,12 @@ static void size_reader_layout(App *app, int width, int height)
     layout_main_menu(app);
     size_brightness_layout(app, width);
     if (app->menu_body) {
-        style_button(app->menu_handle, ui_px(width, 30, 16), false, 0, 255, ui_px(width, 2, 1));
+        int handle_font = ui_px(width, 30, 16);
+        style_button(app->menu_handle, handle_font, false, 0, 255, ui_px(width, 2, 1));
         set_button_border_edges(app->menu_handle, UI_BORDER_LEFT | UI_BORDER_BOTTOM);
         Requisition handle_text = ui_measure_text(api.gtk_bin_get_child(app->menu_handle), "菜单", 0);
+        handle_width = menu_max(handle_width, handle_text.width + 2 * (handle_font / 3));
+        if (handle_width > width) handle_width = width;
         handle_height = menu_max(handle_height, handle_text.height + 2 * ui_px(width, 16, 8));
     }
     api.gtk_widget_set_size_request(app->handle_box, handle_width, handle_height);
@@ -3496,7 +3502,7 @@ static bool build_window(App *app)
     api.gtk_fixed_put(app->menu_body, app->battery_label, 0, 0);
     api.gtk_fixed_put(app->menu_body, app->battery_icon, 0, 0);
     CONNECT(app->battery_icon, "expose-event", on_battery_expose, app);
-    for (int i = 0; i < 7; ++i) {
+    for (size_t i = 0; i < sizeof(app->menu_lines) / sizeof(app->menu_lines[0]); ++i) {
         app->menu_lines[i] = ui_line(0);
         if (!app->menu_lines[i]) return false;
         api.gtk_fixed_put(app->menu_body, app->menu_lines[i], 0, 0);

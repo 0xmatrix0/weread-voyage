@@ -137,6 +137,12 @@ test('local viewport scaling follows screen width and allows enlarged header tex
     assert.equal(native.headerHeight({ innerWidth: 1080, getComputedStyle() {
         return { lineHeight: '100px' };
     } }, {}), 134);
+    assert.equal(native.headerHeight({ innerWidth: 600, getComputedStyle() {
+        return { lineHeight: '26.39px', fontSize: '21.11px' };
+    } }, {}), 54);
+    assert.equal(native.headerHeight({ innerWidth: 1080, getComputedStyle() {
+        return { lineHeight: '76px', fontSize: '60.8px' };
+    } }, {}), 186);
 });
 
 test('initial load callback schedules a watchdog that is cancelled on completion or pause', () => {
@@ -224,7 +230,7 @@ test('exit falls back to ordinary navigation if stop fails or fails to close', (
 test('native header exposes its own menu and exit without the parent window', () => {
     const header = fs.readFileSync(path.join(waf, 'header.html'), 'utf8');
     assert.match(header, /<button id="exit"[^>]*aria-label="退出阅读"/);
-    assert.match(header, /<span class="header-exit-label">退出<\/span>/);
+    assert.match(header, /<span class="header-exit-label"><span class="header-exit-word">退出<\/span><span class="header-exit-word">阅读<\/span><\/span>/);
     const calls = [];
     const controls = { status: element(), exit: element(), 'back-menu': element() };
     const localWindow = {

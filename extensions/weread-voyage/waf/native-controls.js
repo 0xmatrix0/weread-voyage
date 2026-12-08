@@ -19,12 +19,15 @@
     function headerHeight(window, button) {
         var scale = viewportWidth(window) / 1080;
         var height = Math.max(48 + Math.ceil(2 * scale), Math.ceil(96 * scale));
-        // Leave space for enlarged system fonts when their measured line height
-        // exceeds the nominal header geometry.
+        // The exit label has 160s of inner width. Allow two lines when the
+        // four characters no longer fit at the system's enlarged font size.
         if (button && typeof window.getComputedStyle === 'function') {
-            var textHeight = parseFloat(window.getComputedStyle(button, null).lineHeight);
+            var style = window.getComputedStyle(button, null);
+            var textHeight = parseFloat(style.lineHeight);
+            var fontSize = parseFloat(style.fontSize);
+            var lines = fontSize * 4 > 160 * scale ? 2 : 1;
             if (isFinite(textHeight)) {
-                height = Math.max(height, Math.ceil(textHeight + 34 * scale));
+                height = Math.max(height, Math.ceil(textHeight * lines + 34 * scale));
             }
         }
         return height;
