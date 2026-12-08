@@ -55,6 +55,11 @@
             var entry = document.getElementById('entry');
             var state = 'login';
             var mixed = /*__MIXED__*/ false;
+            var navigateBook = /*__NAVIGATE_BOOK__*/ false;
+            var directBook = /*__DIRECT_BOOK__*/ false;
+            var staleBook = /*__STALE_BOOK__*/ false;
+            var documentEpoch = /*__EPOCH__*/ 0;
+            var bookUrl = '/*__BOOK_URL__*/';
             var mixedDrawing = null;
             var previousLayout = null;
             var previousToolbar = null;
@@ -64,7 +69,7 @@
             function record(name) {
                 var request = new XMLHttpRequest();
                 request.open('GET', '/event?name=' + encodeURIComponent(name) +
-                    '&sequence=' + (++sequence), true);
+                    '&sequence=' + (++sequence) + '&epoch=' + documentEpoch, true);
                 request.send(null);
             }
             function viewport() { return innerWidth + 'x' + innerHeight; }
@@ -114,6 +119,10 @@
             }
 
             function openBook() {
+                if (navigateBook) {
+                    window.location.href = bookUrl;
+                    return;
+                }
                 entry.style.display = 'none';
                 document.getElementById('book').style.display = 'block';
                 state = 'book';
@@ -121,17 +130,22 @@
                 var lines = Math.max(1, Math.floor((reader.clientHeight - 42) / 32));
                 for (var i = 0; i < lines; i++) {
                     var line = document.createElement('p');
-                    line.textContent = '合成分页正文第 ' + (i + 1) + ' 行，保持原网站排版';
+                    line.textContent = staleBook ? '' :
+                        '合成分页正文第 ' + (i + 1) + ' 行，保持原网站排版';
                     textPage.appendChild(line);
                 }
                 canvas.width = Math.floor(reader.clientWidth * 0.38);
                 canvas.height = Math.floor(reader.clientHeight * 0.70);
                 var context = canvas.getContext('2d');
-                context.fillStyle = '#507fa4';
+                context.fillStyle = staleBook ? '#ffffff' : '#507fa4';
                 context.fillRect(0, 0, canvas.width, canvas.height);
-                context.fillStyle = '#112233';
-                for (var y = 30; y < canvas.height - 30; y += 45)
-                    context.fillRect(18, y, canvas.width - 36, 12);
+                if (staleBook) {
+                    document.getElementById('end-probe').style.background = '#fff';
+                } else {
+                    context.fillStyle = '#112233';
+                    for (var y = 30; y < canvas.height - 30; y += 45)
+                        context.fillRect(18, y, canvas.width - 36, 12);
+                }
                 if (mixed) {
                     mixedDrawing = document.createElement('canvas');
                     mixedDrawing.width = mixedDrawing.height = 18;
@@ -140,6 +154,7 @@
                 }
                 observe();
                 record('state-book');
+                record(staleBook ? 'book-content-stale' : 'book-content-fresh');
             }
 
             document.getElementById('entry-action').onclick = function () {
@@ -210,7 +225,8 @@
                 })(toolbar.children[i], actions[i]);
             }
             record('initial-viewport:' + viewport());
-            record('state-login');
+            if (directBook) openBook();
+            else record('state-login');
             var missingImage = new Image();
             missingImage.onerror = function () { record('fixture-resource-404'); };
             missingImage.src = '/fixture-missing-resource.png';

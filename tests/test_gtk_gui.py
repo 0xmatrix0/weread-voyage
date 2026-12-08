@@ -35,6 +35,10 @@ from urllib.parse import parse_qs, urlsplit
 ROOT = Path(__file__).resolve().parents[1]
 SITE = "ink.weread.qq.com"
 TITLE = "L:A_N:application_ID:com.github.wereadvoyage.reader_PC:N_O:U"
+BOOK_REQUEST = "/web/reader/fixture-book?chapter=chapter-2&offset=37"
+BOOK_PATH = urlsplit(BOOK_REQUEST).path
+SESSION_COOKIE = "weread_fixture_session=logged-in"
+EVENT_EPOCH_SIZE = 1000000
 
 
 def command(*args, **kwargs):
@@ -105,12 +109,23 @@ def install_test_trust(directory, stack):
 def serve_fixture(cert, key, events, fixture_state, stack):
     fixture = (ROOT / "tests/test_gtk_gui.html").read_bytes()
 
+    def page_fixture(epoch=0, direct=False, stale=False, navigate=False):
+        content = fixture
+        for marker, enabled in (("MIXED", fixture_state["mixed"]),
+                                ("NAVIGATE_BOOK", navigate), ("DIRECT_BOOK", direct),
+                                ("STALE_BOOK", stale)):
+            if enabled:
+                content = content.replace(f"/*__{marker}__*/ false".encode(), b"true")
+        return content.replace(b"/*__EPOCH__*/ 0", str(epoch).encode()).replace(
+            b"/*__BOOK_URL__*/", BOOK_REQUEST.encode())
+
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
 
         def do_GET(self):
             parsed = urlsplit(self.path)
+            set_cookie = False
             if parsed.path == "/":
                 if fixture_state.get("fail_main"):
                     fixture_state["main_failures"] += 1
@@ -118,11 +133,22 @@ def serve_fixture(cert, key, events, fixture_state, stack):
                     self.connection.shutdown(socket.SHUT_RDWR)
                     return
                 fixture_state["main_successes"] += 1
-                content = fixture.replace(b"/*__MIXED__*/ false", b"true") if fixture_state["mixed"] else fixture
+                set_cookie = fixture_state["refresh_case"]
+                content = page_fixture(navigate=set_cookie)
+                content_type = "text/html; charset=utf-8"
+            elif parsed.path == BOOK_PATH and fixture_state["refresh_case"]:
+                requests = fixture_state["book_requests"]
+                requests.append((self.path, self.headers.get("Cookie", "")))
+                epoch = len(requests)
+                if epoch == 2:
+                    fixture_state["refresh_release"].wait(timeout=10)
+                content = page_fixture(epoch=epoch, direct=True, stale=epoch == 1)
                 content_type = "text/html; charset=utf-8"
             elif parsed.path == "/event":
                 fields = parse_qs(parsed.query)
-                events.append((int(fields["sequence"][0]), fields["name"][0]))
+                epoch = int(fields["epoch"][0])
+                events.append((epoch * EVENT_EPOCH_SIZE + int(fields["sequence"][0]),
+                               fields["name"][0]))
                 content = b"ok"
                 content_type = "text/plain"
             else:
@@ -132,6 +158,8 @@ def serve_fixture(cert, key, events, fixture_state, stack):
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(content)))
             self.send_header("Cache-Control", "no-store")
+            if set_cookie:
+                self.send_header("Set-Cookie", SESSION_COOKIE + "; Path=/; Secure; HttpOnly")
             self.end_headers()
             self.wfile.write(content)
 
@@ -325,6 +353,10 @@ class GtkGuiTest(unittest.TestCase):
                     fixture_state["fail_main"] = not fake_lipc and not large_font
                     fixture_state["main_failures"] = 0
                     fixture_state["main_successes"] = 0
+                    fixture_state["refresh_case"] = fake_lipc and not mixed
+                    fixture_state["book_requests"] = []
+                    fixture_state["refresh_release"] = threading.Event()
+                    fixture_state["event_epoch"] = 0
                     if large_font:
                         battery_file.write_text("8\n")
                     elif fake_lipc:
@@ -439,7 +471,8 @@ class GtkGuiTest(unittest.TestCase):
             return result.stdout.strip().splitlines()[0] if result.returncode == 0 else ""
 
         def names():
-            return [name for _, name in sorted(events)]
+            return [name for order, name in sorted(events)
+                    if order // EVENT_EPOCH_SIZE == fixture_state["event_epoch"]]
 
         def records(prefix):
             return [event[len(prefix):] for event in names() if event.startswith(prefix)]
@@ -641,6 +674,31 @@ class GtkGuiTest(unittest.TestCase):
             self.assertTrue(matches, "Battery badge geometry was not reported")
             return tuple(map(int, matches[-1]))
 
+        refresh_width = width // 3
+
+        def refresh_baseline():
+            return screen_region(env["DISPLAY"], offset_x, offset_y, refresh_width, 220)
+
+        def refresh_pixels(y):
+            return screen_region(env["DISPLAY"], offset_x, offset_y + y, refresh_width, 64)
+
+        def refresh_background(baseline, y):
+            self.assertLessEqual(y + 64, 220)
+            return baseline[y * refresh_width:(y + 64) * refresh_width]
+
+        def assert_refresh_visible(baseline, y):
+            background = refresh_background(baseline, y)
+            def painted():
+                observed = refresh_pixels(y)
+                changed = sum(a != b for a, b in zip(background, observed))
+                return changed >= len(observed) * 0.6 and sum(badge_text(observed)) > 20
+            wait_for(painted, "Refresh button did not visibly cover its native button area", timeout=3)
+            return refresh_pixels(y)
+
+        def wait_refresh_hidden(baseline, y):
+            wait_for(lambda: refresh_pixels(y) == refresh_background(baseline, y),
+                     "Refresh button remained visible after menu closed", timeout=3)
+
         def badge_text(pixels):
             return bytes(max(color >> 16 & 255, color >> 8 & 255, color & 255) < 80
                          for color in pixels)
@@ -721,15 +779,20 @@ class GtkGuiTest(unittest.TestCase):
             for value, (req_width, req_height, reference) in references.items():
                 with self.subTest(battery=value):
                     battery_file.write_text(f"{value}\n")
+                    closed_refresh = refresh_baseline() if value == 8 else None
                     open_menu(compact=True)
                     time.sleep(0.25)
                     bx, by, bw, bh = badge_geometry()
+                    if value == 8:
+                        assert_refresh_visible(closed_refresh, by)
                     visible_width = min(bw, width - bx)
                     visible_height = min(bh, height - by)
                     actual = glyph_mask(screen_region(
                         env["DISPLAY"], offset_x + bx, offset_y + by,
                         visible_width, visible_height), visible_width)
                     outside_close(width // 2, height // 2)
+                    if value == 8:
+                        wait_refresh_hidden(closed_refresh, by)
                     overlap, tail_recall = glyph_overlap(reference, actual)
                     print(f"Battery {value}% at 192 DPI: reference {reference[0]}x{reference[1]}, "
                           f"screen {actual[0]}x{actual[1]}, overlap {overlap:.3f}, "
@@ -753,11 +816,11 @@ class GtkGuiTest(unittest.TestCase):
 
         # The compact native overlay remains reachable in the login/unknown state.
         closed_badge = badge_pixels()
-        untouched_corner = ui_pixel(width // 4, 80)
+        untouched_center = ui_pixel(width // 2, 80)
         open_menu(compact=True)
         initial_badge = wait_badge(closed_badge)
-        self.assertEqual(ui_pixel(width // 4, 80), untouched_corner,
-                         "Battery badge covered more than its small corner")
+        self.assertEqual(ui_pixel(width // 2, 80), untouched_center,
+                         "The space between refresh and battery should leave the page visible")
         if light_library is None:
             # The stock interface is absent on this desktop Linux test environment.
             open_light(None)
@@ -798,6 +861,63 @@ class GtkGuiTest(unittest.TestCase):
         click(width // 2, height // 2)
         wait_for(lambda: "state-shelf" in names(), "Login-to-shelf transition did not work")
         click(width // 2, height // 2)
+        if fixture_state["refresh_case"]:
+            requests = fixture_state["book_requests"]
+            release = fixture_state["refresh_release"]
+            wait_for(lambda: len(requests) == 1, "The official book path was not requested")
+            fixture_state["event_epoch"] = 1
+            wait_for(lambda: "book-content-stale" in names() and "ready" in names() and
+                     logs().count("load main-document-ready") >= 2,
+                     "The initial empty book document did not become ready")
+            self.assertEqual(records("initial-viewport:"), [expected_viewport])
+            self.assertEqual(records("ready-viewport:"), [expected_viewport])
+            wait_for(lambda: ui_pixel(width - 40, height // 10) == 0xFFFFFF and
+                     ui_pixel(width - 12, height - 60 - 12) == 0xFFFFFF,
+                     "The initial fixture did not show empty book content")
+            self.assertEqual(requests[0][0], BOOK_REQUEST)
+            self.assertIn(SESSION_COOKIE, requests[0][1].split("; "))
+            stale_page_events = records("page-")
+            stale_turns = names().count("page-turn")
+            closed_badge = badge_pixels()
+            closed_refresh = refresh_baseline()
+            open_menu(compact=True)
+            wait_badge(closed_badge)
+            refresh_y = badge_geometry()[1]
+            assert_refresh_visible(closed_refresh, refresh_y)
+            previous_refreshes = logs().count("load user-refresh")
+            try:
+                click(width // 6, refresh_y + 32)
+                wait_for(lambda: logs().count("load user-refresh") == previous_refreshes + 1 and
+                         len(requests) == 2, "One refresh tap did not reload the current book URI")
+                self.assertTrue(title_flags(wt_off), "PagePress remained enabled during reload")
+                no_turn("Page_Down", "next")
+                self.assertEqual(records("page-"), stale_page_events)
+                self.assertEqual(names().count("page-turn"), stale_turns)
+                self.assertEqual(requests, [(BOOK_REQUEST, requests[0][1])] * 2)
+                self.assertEqual(fixture_state["main_successes"], 1,
+                                 "Refresh navigated back to the website home page")
+            finally:
+                release.set()
+            fixture_state["event_epoch"] = 2
+            wait_for(lambda: "book-content-fresh" in names() and "ready" in names(),
+                     "Refreshed book document did not finish loading")
+            wait_reader()
+            wait_for(lambda: ui_pixel(width - 40, height // 10) == 0x507FA4 and
+                     ui_pixel(width - 12, height - 60 - 12) == 0x000000,
+                     "Refreshing did not restore visible page content")
+            self.assertEqual(ui_pixel(5, 80), 0xDCE9F2,
+                             "Refresh button stayed visible on the refreshed page")
+            self.assertEqual(records("initial-viewport:"), [expected_viewport])
+            self.assertEqual(records("ready-viewport:"), [expected_viewport])
+            self.assertFalse(records("page-"), "Refresh leaked a tap into the new document")
+            self.assertEqual(names().count("page-turn"), 0)
+            page_turn("Page_Down", "next")
+            time.sleep(0.25)
+            self.assertEqual(len(requests), 2, "One refresh tap generated additional requests")
+            self.assertEqual(logs().count("load user-refresh"), previous_refreshes + 1)
+            self.assertEqual(window_id(), window)
+            resize_count = len(records("resize:"))
+            print("Book refresh: same path/query and session, restored screen content and PagePress")
         wait_for(lambda: "state-book" in names() and bool(records("initial-layout:")),
                  "Shelf-to-reader transition did not work")
         wait_reader()
@@ -837,9 +957,13 @@ class GtkGuiTest(unittest.TestCase):
         before_page = records("page-")
         before_turns = names().count("page-turn")
         closed_badge = badge_pixels()
+        closed_refresh = refresh_baseline() if fixture_state["refresh_case"] else None
         battery_file.unlink()
         open_menu()
         wait_badge(closed_badge)
+        if closed_refresh is not None:
+            refresh_y = badge_geometry()[1]
+            refresh_signature = assert_refresh_visible(closed_refresh, refresh_y)
         hold_read.touch()
         open_light_panel(timeout=2)
         wait_for(lambda: "get-blocked 0" in operations(), "Slow frontlight read did not start",
@@ -847,6 +971,9 @@ class GtkGuiTest(unittest.TestCase):
         self.assertIn("brightness read queued", logs())
         wait_for(lambda: ui_pixel(width // 3, 90) == 0,
                  "Brightness panel was not painted while reading", timeout=2)
+        if closed_refresh is not None:
+            wait_for(lambda: refresh_pixels(refresh_y) != refresh_signature,
+                     "Refresh button remained visible over brightness")
         self.assertEqual(writes(), [])
         self.assertEqual(level(), 12)
         loading_label = label_pixels()
@@ -989,6 +1116,8 @@ class GtkGuiTest(unittest.TestCase):
         self.assertNotIn("unexpected-property", light_operations.read_text())
         assert_layout_and_pixels()
         wait_badge_hidden(closed_badge)
+        if closed_refresh is not None:
+            wait_refresh_hidden(closed_refresh, refresh_y)
 
         # A tap directly on the battery chip dismisses the menu and never reaches
         # the site's own reading event handlers or changes the reading viewport.
