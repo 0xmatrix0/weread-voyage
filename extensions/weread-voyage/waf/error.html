@@ -4,17 +4,18 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>微信读书加载失败</title>
+    <script src="native-controls.js"></script>
     <link rel="stylesheet" href="shell.css">
+    <noscript><style>#usb-help[hidden] { display: block !important; }</style></noscript>
 </head>
-<body class="shell">
+<body class="shell error">
     <div class="message-area">
         <h1>无法打开微信读书</h1>
         <p>请检查 Wi-Fi 连接后重新打开。</p>
-        <button id="exit" type="button">退出阅读</button>
-        <p id="status" role="status"></p>
-        <p class="detail">无法退出时，可使用系统主页。也可连接 USB，在 extensions/weread-voyage/ 中建立空文件 exit.request，然后安全弹出 Kindle。</p>
+        <div class="error-action"><button id="exit" class="primary" type="button">退出阅读</button></div>
+        <p id="status" class="detail" role="status"></p>
+        <p id="usb-help" class="usb-help" hidden>无法退出时，请使用系统主页。也可连接 USB，在 <span class="file-path">extensions/weread-voyage/</span> 中建立空文件 <span class="file-path">exit.request</span>，然后安全弹出 Kindle。</p>
     </div>
-    <script src="native-controls.js"></script>
     <script src="native-header.js"></script>
 </body>
 </html>

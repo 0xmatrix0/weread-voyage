@@ -4,7 +4,9 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>页航</title>
+    <script src="native-controls.js"></script>
     <link rel="stylesheet" href="shell.css">
+    <noscript><style>#usb-help[hidden] { display: block !important; }</style></noscript>
     <script src="/var/local/mesquite/shared/javascripts/Kindle.js"></script>
     <script src="/var/local/mesquite/shared/javascripts/logging.js"></script>
     <script src="/var/local/mesquite/shared/javascripts/eventing.js"></script>
@@ -12,19 +14,22 @@
     <script src="/var/local/mesquite/shared/javascripts/storage.js"></script>
     <script src="/var/local/mesquite/shared/javascripts/applicationManager.js"></script>
 </head>
-<body class="shell">
+<body class="shell landing">
     <div class="message-area" id="menu-dismiss">
-        <h1>页航 · 兼容阅读</h1>
-        <p id="status" role="status">准备系统网页窗口…</p>
-        <p class="detail">阅读时保留微信读书自己的工具栏。设备支持时，使用页航顶部退出按钮或系统主页返回。</p>
+        <div class="brand">
+            <h1>页航</h1>
+            <p>WeRead Voyage</p>
+        </div>
+        <p class="status-line">状态：<span id="status" role="status">准备兼容阅读窗口…</span></p>
         <p id="mode-note" class="detail"></p>
-        <button id="retry" class="primary" type="button" disabled>打开微信读书</button>
-        <button id="resume" class="primary" type="button" hidden disabled>返回阅读</button>
-        <button id="exit" type="button">退出阅读</button>
-        <p class="detail">找不到退出按钮时，可先尝试系统主页。若仍无法退出，请连接 USB，在 extensions/weread-voyage/ 中建立空文件 exit.request，然后安全弹出 Kindle。</p>
+        <div class="main-action">
+            <button id="retry" class="primary" type="button" disabled>打开微信读书</button>
+            <button id="resume" class="primary" type="button" hidden disabled>返回阅读</button>
+        </div>
+        <div class="exit-area"><button id="exit" type="button">退出阅读</button></div>
+        <p id="usb-help" class="usb-help" hidden>找不到退出按钮时，先尝试系统主页。若仍无法退出，请连接 USB，在 <span class="file-path">extensions/weread-voyage/</span> 中建立空文件 <span class="file-path">exit.request</span>，然后安全弹出 Kindle。</p>
     </div>
     <script src="runtime-config.js"></script>
-    <script src="native-controls.js"></script>
     <script src="shell.js"></script>
 </body>
 </html>

@@ -11,6 +11,7 @@
         var resume = document.getElementById('resume');
         var retry = document.getElementById('retry');
         var exit = document.getElementById('exit');
+        var usbHelp = document.getElementById('usb-help');
         var dismiss = document.body;
         var created = false;
         var creating = false;
@@ -18,6 +19,7 @@
         var active = false;
         var pendingGo = null;
         var loadWatchdog = null;
+        var exitNeedsHelp = false;
 
         function kindle() {
             return window.kindle;
@@ -27,8 +29,22 @@
             return kindle() && kindle().chrome;
         }
 
-        function report(message) {
+        function syncExitHelp() {
+            if (usbHelp) {
+                if (exitNeedsHelp || !native.canExit(kindle())) {
+                    usbHelp.removeAttribute('hidden');
+                } else {
+                    usbHelp.setAttribute('hidden', 'hidden');
+                }
+            }
+        }
+
+        function report(message, showHelp) {
             status.textContent = message;
+            if (typeof showHelp === 'boolean') {
+                exitNeedsHelp = showHelp;
+            }
+            syncExitHelp();
         }
 
         var exitAction = native.createExitAction(window, report);
@@ -89,10 +105,10 @@
 
         function revealContent() {
             if (native.displayContent(kindle(), true)) {
-                report('阅读中。请使用微信读书原有工具栏。');
+                report('兼容阅读 · 使用网页原有工具栏');
                 return true;
             }
-            report('此固件无法切换阅读窗口，请退出后重新打开。');
+            report('无法切换阅读窗口，请退出后重新打开。');
             return false;
         }
 
@@ -106,7 +122,7 @@
                 uri = window.location.href.replace(/[^/]*$/, 'header.html');
             }
             try {
-                api.createHeader(uri, 84, true);
+                api.createHeader(uri, native.headerHeight(window, exit), true);
             } catch (error) {
                 // Header support differs across firmware versions. System chrome
                 // remains in place, and the supervisor has an independent exit.
@@ -119,7 +135,7 @@
             }
             var api = chrome();
             if (!api || typeof api.createContentWindow !== 'function') {
-                report('此固件无法打开独立内容窗口。');
+                report('无法打开兼容阅读窗口。');
                 showRetry(true);
                 resume.disabled = true;
                 return;
@@ -150,10 +166,10 @@
                 if (!resume.disabled) {
                     resume.removeAttribute('hidden');
                 }
-                report('请使用微信读书原有的书架、目录及底部工具栏。');
+                report('兼容阅读 · 使用网页原有工具栏');
             } catch (error) {
                 clearWatchdog();
-                report('无法打开微信读书，请检查网络或退出重试。');
+                report('无法打开微信读书，请检查网络后重试。');
                 showRetry(!created);
                 retry.disabled = created;
             } finally {
@@ -167,13 +183,14 @@
                 pendingGo = null;
             }
             active = true;
+            syncExitHelp();
             if (!created && !creating) {
                 var api = chrome();
                 if (!api || typeof api.createContentWindow !== 'function') {
-                    report('此固件无法打开独立系统网页窗口。');
+                    report('无法打开兼容阅读窗口。');
                     retry.disabled = true;
                 } else {
-                    report('点击下方按钮打开微信读书。');
+                    report('兼容阅读窗口已就绪');
                     retry.disabled = false;
                 }
                 showRetry(true);
@@ -197,8 +214,8 @@
         function bind() {
             var config = window.WereadVoyageConfig || {};
             note.textContent = config.pagePressMode === 'mapped' ?
-                '该窗口无法确认阅读状态，映射翻页已暂停。请使用触屏。' :
-                '压感键由系统传递，能否翻页取决于固件和网页。';
+                '保留网页原有工具栏；映射翻页已暂停，请使用触屏。' :
+                '保留网页原有工具栏，压感键由系统传递。';
 
             resume.addEventListener('click', revealContent, false);
             retry.addEventListener('click', open, false);

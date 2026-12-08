@@ -345,6 +345,14 @@ class LauncherTests(unittest.TestCase):
             [item["name"] for item in items[0]["items"]],
             ["打开微信读书", "no framework", "Exit · 返回首页"],
         )
+        self.assertEqual(
+            [(item["action"], item["params"]) for item in items[0]["items"]],
+            [
+                ("/bin/sh", "./bin/launch.sh normal"),
+                ("/bin/sh", "./bin/launch.sh no-framework"),
+                ("/bin/sh", "./bin/exit.sh"),
+            ],
+        )
 
     def test_normal_gtk_duplicate_focus_and_exit(self):
         self.run_script("launch.sh", "normal")

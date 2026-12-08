@@ -4,16 +4,15 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>页航</title>
+    <script src="native-controls.js"></script>
     <link rel="stylesheet" href="shell.css">
 </head>
 <body class="native-header">
     <div class="header-row">
-        <span>页航 · 兼容</span>
-        <button id="back-menu" type="button">返回菜单</button>
-        <button id="exit" class="primary" type="button">退出阅读</button>
+        <div class="header-cell header-side"><button id="back-menu" class="header-button" type="button" aria-label="返回菜单">菜单</button></div>
+        <div class="header-cell"><span class="header-status" id="status" role="status">兼容阅读</span></div>
+        <div class="header-cell header-side"><button id="exit" class="header-button" type="button" aria-label="退出阅读"><span class="header-exit-label">退出</span></button></div>
     </div>
-    <div id="status" role="status"></div>
-    <script src="native-controls.js"></script>
     <script src="native-header.js"></script>
 </body>
 </html>

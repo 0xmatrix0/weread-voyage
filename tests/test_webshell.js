@@ -25,9 +25,10 @@ function element() {
 
 function session(options = {}) {
     const elements = {};
-    for (const id of ['status', 'mode-note', 'resume', 'retry', 'exit', 'menu-dismiss']) {
+    for (const id of ['status', 'mode-note', 'resume', 'retry', 'exit', 'menu-dismiss', 'usb-help']) {
         elements[id] = element();
     }
+    elements['usb-help'].hidden = true;
     const calls = [];
     const events = {};
     const timers = new Map();
@@ -81,6 +82,7 @@ test('WAF launch creates one native content window for both input modes', () => 
     assert.equal(s.calls.filter(c => c[0] === 'content').length, 0,
         'compatibility landing page must be visible before opening remote content');
     assert.equal(s.elements.retry.disabled, false);
+    assert.equal(s.elements['usb-help'].hidden, true);
     s.elements.retry.click();
     s.events.pause();
     s.events.go();
@@ -89,10 +91,11 @@ test('WAF launch creates one native content window for both input modes', () => 
         ['content', 'https://ink.weread.qq.com/']
     ]);
     assert.deepEqual(s.calls.find(c => c[0] === 'header'), [
-        'header', 'file:///opt/var/local/mesquite/weread/header.html', 84, true
+        'header', 'file:///opt/var/local/mesquite/weread/header.html', 96, true
     ]);
     assert.match(s.elements['mode-note'].textContent, /映射翻页已暂停/);
     assert.equal(s.elements.resume.disabled, false);
+    assert.equal(s.elements['usb-help'].hidden, true);
     s.elements.resume.click();
     assert.deepEqual(s.calls.at(-1), ['display', 'foreground']);
     let consumed = false;
@@ -111,6 +114,9 @@ test('WAF launch creates one native content window for both input modes', () => 
 
 test('native controls use fixed messages and tolerate missing methods', () => {
     assert.equal(native.exit(null), false);
+    assert.equal(native.canExit(null), false);
+    assert.equal(native.canExit({ messaging: { sendStringMessage() {} } }), true);
+    assert.equal(native.canExit({ appmgr: { back() {} } }), true);
     assert.equal(native.exit({ messaging: { sendStringMessage() { throw new Error(); } } }), false);
     assert.equal(native.back(null), false);
     assert.equal(native.back({ appmgr: { back() { throw new Error(); } } }), false);
@@ -119,6 +125,18 @@ test('native controls use fixed messages and tolerate missing methods', () => {
         assert.equal(v, 'background');
         return true;
     } } }, false), true);
+});
+
+test('local viewport scaling follows screen width and allows enlarged header text', () => {
+    const document = { documentElement: { clientWidth: 800, style: {} } };
+    native.applyViewportScale({ document });
+    assert.equal(document.documentElement.style.fontSize, `${800 / 108}px`);
+    assert.equal(native.headerHeight({ innerWidth: 1080 }), 96);
+    assert.equal(native.headerHeight({ innerWidth: 800 }), 72);
+    assert.equal(native.headerHeight({ innerWidth: 600 }), 54);
+    assert.equal(native.headerHeight({ innerWidth: 1080, getComputedStyle() {
+        return { lineHeight: '100px' };
+    } }, {}), 134);
 });
 
 test('initial load callback schedules a watchdog that is cancelled on completion or pause', () => {
@@ -153,6 +171,7 @@ test('unsupported and rejected native calls retain the local retry and exit cont
     failed.elements.retry.click();
     assert.equal(failed.elements.retry.hidden, false);
     assert.equal(failed.elements.resume.disabled, true);
+    assert.equal(failed.elements['usb-help'].hidden, true);
     failed.chrome.createContentWindow = () => {};
     failed.elements.retry.click();
     assert.equal(failed.elements.retry.hidden, true);
@@ -164,6 +183,17 @@ test('unsupported and rejected native calls retain the local retry and exit cont
     assert.equal(missing.elements.retry.disabled, true);
     missing.elements.exit.click();
     assert.equal(missing.calls.at(-1)[2], 'stop');
+
+    const unavailableExit = session();
+    delete unavailableExit.window.kindle.messaging;
+    delete unavailableExit.window.kindle.appmgr;
+    unavailableExit.events.go();
+    assert.equal(unavailableExit.elements['usb-help'].hidden, false);
+    unavailableExit.elements.retry.click();
+    assert.equal(unavailableExit.elements['usb-help'].hidden, false);
+    unavailableExit.window.kindle.appmgr = { back() {} };
+    unavailableExit.events.go();
+    assert.equal(unavailableExit.elements['usb-help'].hidden, true);
 });
 
 test('exit falls back to ordinary navigation if stop fails or fails to close', () => {
@@ -174,6 +204,7 @@ test('exit falls back to ordinary navigation if stop fails or fails to close', (
     assert.deepEqual(missingMessaging.calls.at(-1), ['back']);
     missingMessaging.runTimers();
     assert.match(missingMessaging.elements.status.textContent, /系统主页/);
+    assert.equal(missingMessaging.elements['usb-help'].hidden, false);
 
     const notClosed = session();
     notClosed.events.go();
@@ -192,7 +223,8 @@ test('exit falls back to ordinary navigation if stop fails or fails to close', (
 
 test('native header exposes its own menu and exit without the parent window', () => {
     const header = fs.readFileSync(path.join(waf, 'header.html'), 'utf8');
-    assert.match(header, /<button id="exit"[^>]*>退出阅读<\/button>/);
+    assert.match(header, /<button id="exit"[^>]*aria-label="退出阅读"/);
+    assert.match(header, /<span class="header-exit-label">退出<\/span>/);
     const calls = [];
     const controls = { status: element(), exit: element(), 'back-menu': element() };
     const localWindow = {
@@ -222,7 +254,26 @@ test('visible compatibility and error pages explain the USB recovery route', () 
         assert.match(markup, /exit\.request/);
         assert.match(markup, /安全弹出/);
         assert.match(markup, /系统主页/);
+        assert.match(markup, /id="usb-help"[^>]*hidden/);
     }
+});
+
+test('independent error page reveals USB help when local exit is unavailable', () => {
+    const controls = { status: element(), exit: element(), 'usb-help': element() };
+    controls['usb-help'].hidden = true;
+    const localWindow = {
+        document: { getElementById: id => controls[id] },
+        kindle: { messaging: { sendStringMessage() { return false; } } },
+        setTimeout() { return 1; },
+        clearTimeout() {},
+        addEventListener() {}
+    };
+    vm.runInNewContext(fs.readFileSync(path.join(waf, 'native-controls.js'), 'utf8'), localWindow);
+    vm.runInNewContext(fs.readFileSync(path.join(waf, 'native-header.js'), 'utf8'), localWindow);
+    assert.equal(controls['usb-help'].hidden, true);
+    controls.exit.click();
+    assert.equal(controls['usb-help'].hidden, false);
+    assert.match(controls.status.textContent, /系统主页/);
 });
 
 test('WAF manifest requests private persistent app cookies without Amazon tokens', () => {

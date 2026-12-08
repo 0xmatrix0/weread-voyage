@@ -3,7 +3,39 @@
 
     // Only these fixed requests are sent from our local WAF documents.
     var APP_ID = 'com.github.wereadvoyage.reader';
-    var EXIT_HELP = '请使用系统主页，或通过 USB 建立 exit.request 文件退出。';
+    var EXIT_HELP = '请尝试系统主页或 USB exit.request 退出。';
+
+    function viewportWidth(window) {
+        var documentElement = window.document && window.document.documentElement;
+        return window.innerWidth || (documentElement && documentElement.clientWidth) || 1080;
+    }
+
+    function applyViewportScale(window) {
+        if (window.document && window.document.documentElement) {
+            window.document.documentElement.style.fontSize = (viewportWidth(window) / 108) + 'px';
+        }
+    }
+
+    function headerHeight(window, button) {
+        var scale = viewportWidth(window) / 1080;
+        var height = Math.max(48 + Math.ceil(2 * scale), Math.ceil(96 * scale));
+        // Leave space for enlarged system fonts when their measured line height
+        // exceeds the nominal header geometry.
+        if (button && typeof window.getComputedStyle === 'function') {
+            var textHeight = parseFloat(window.getComputedStyle(button, null).lineHeight);
+            if (isFinite(textHeight)) {
+                height = Math.max(height, Math.ceil(textHeight + 34 * scale));
+            }
+        }
+        return height;
+    }
+
+    function canExit(kindled) {
+        return !!(kindled && (
+            (kindled.messaging && typeof kindled.messaging.sendStringMessage === 'function') ||
+            (kindled.appmgr && typeof kindled.appmgr.back === 'function')
+        ));
+    }
 
     function exit(kindled) {
         var messaging = kindled && kindled.messaging;
@@ -57,13 +89,13 @@
         function navigateBack() {
             timer = null;
             if (back(window.kindle)) {
-                report('正在返回系统…');
+                report('正在返回系统…', false);
                 timer = window.setTimeout(function () {
                     timer = null;
-                    report(EXIT_HELP);
+                    report(EXIT_HELP, true);
                 }, 2500);
             } else {
-                report(EXIT_HELP);
+                report(EXIT_HELP, true);
             }
         }
 
@@ -75,7 +107,7 @@
                 return;
             }
             if (exit(window.kindle)) {
-                report('正在请求退出…');
+                report('正在退出阅读…', false);
                 // Mesquite may accept a message without closing the window.
                 // If the local app is still active, try ordinary system Back.
                 timer = window.setTimeout(navigateBack, 1500);
@@ -88,11 +120,16 @@
     }
 
     var controls = {
-        exit: exit, back: back, displayContent: displayContent, createExitAction: createExitAction
+        exit: exit, back: back, displayContent: displayContent, createExitAction: createExitAction,
+        headerHeight: headerHeight, applyViewportScale: applyViewportScale, canExit: canExit
     };
     if (typeof module === 'object' && module.exports) {
         module.exports = controls;
     } else {
         root.WereadVoyageNative = controls;
+        applyViewportScale(root);
+        if (typeof root.addEventListener === 'function') {
+            root.addEventListener('resize', function () { applyViewportScale(root); }, false);
+        }
     }
 }(this));
