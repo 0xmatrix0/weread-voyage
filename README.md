@@ -6,7 +6,7 @@
 
 ## 安装
 
-1. 下载预览安装包并解压。[下载 ZIP](https://github.com/0xmatrix0/weread-voyage/releases/download/v0.1.0-preview.7/weread-voyage-preview.zip)
+1. 下载预览安装包并解压。[下载 ZIP](https://github.com/0xmatrix0/weread-voyage/releases/download/v0.1.0-preview.8/weread-voyage-preview.zip)
 2. 用 USB 连接已越狱、已安装 KUAL 的 Voyage，将 `extensions/weread-voyage/` 复制到 Kindle 磁盘根目录的 `extensions/` 下。
    从旧预览版升级时合并覆盖扩展文件即可，保留自己的设置文件。无需卸载，卸载会清理本地会话。
 3. 安全弹出设备，选择 **KUAL → 页航 → 打开微信读书**。按网页提示扫码即可阅读。
@@ -20,6 +20,7 @@
 | 常规阅读 | 「打开微信读书」保留原生界面，在全屏窗口访问[微信读书 Kindle 网页](https://ink.weread.qq.com)。 |
 | 精简模式 | 「no framework」临时停止原生 GUI，退出时恢复。建议先体验常规模式，再用同一本书对照效果。 |
 | 阅读菜单 | 在 GTK 阅读页，轻点屏幕上方 **1/5** 的任意横向位置即可打开菜单。微信读书的底栏默认由网页控制。想收起它时可点「隐藏底栏」，成功后点「恢复底栏」可还原。底栏显示时仍可用 PagePress 翻页，选字或打开目录、字体等弹窗时暂停。 |
+| 刷新本页 | 正文空白或加载停滞时，轻点书页顶部 **1/5**，点菜单第二行左侧的「刷新本页」。书页还没被识别时，可点右上角「菜单 / 退出」打开同一菜单。GTK 会在当前窗口重新加载这个网址，继续使用原登录会话。 |
 | 电量 | 打开 GTK 阅读菜单，按钮行右下方显示设备当前的电量百分比。每次打开菜单时更新，收起菜单后继续全屏阅读。 |
 | 前光亮度 | 轻点书页顶部 **1/5**，选择「亮度」。常规 GTK 模式请求 Kindle 原厂快捷设置，调好后可点面板外收起。若原厂面板未出现，可直接使用页航的亮度条。`no framework` 会停用原厂面板，由页航显示黑白亮度条，可点选、拖动或用「减一档」「加一档」微调。系统范围为 0–24 档，0 是 Voyage 的最低亮度。 |
 | 翻页 | GTK 默认在识别到书页时映射 PagePress。对照系统传键时，将扩展目录中的 `pagepress.mode` 写为 `native` 并重开；已有显式设置会保留。 |
