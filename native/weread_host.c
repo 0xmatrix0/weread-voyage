@@ -34,6 +34,7 @@
 #define APP_TITLE_WT_OFF APP_TITLE "_WT:false_WTPB:false_WTNB:false"
 #define APP_TITLE_WT_ON APP_TITLE "_WT:true_WTPB:true_WTNB:true"
 #define MENU_HEIGHT 64
+#define REFRESH_HEIGHT 64
 #define BATTERY_BADGE_PAD_X 8
 #define BATTERY_BADGE_PAD_Y 4
 #define BRIGHTNESS_HEADER_HEIGHT 64
@@ -107,6 +108,11 @@ enum {
     GDK_BUTTON_RELEASE_MASK = 1 << 9,
     GDK_PAGE_UP = 0xff55,
     GDK_PAGE_DOWN = 0xff56,
+    WEBKIT_NAVIGATION_LINK_CLICKED = 0,
+    WEBKIT_NAVIGATION_FORM_SUBMITTED = 1,
+    WEBKIT_NAVIGATION_BACK_FORWARD = 2,
+    WEBKIT_NAVIGATION_FORM_RESUBMITTED = 4,
+    WEBKIT_NAVIGATION_OTHER = 5,
     WEBKIT_LOAD_FIRST_VISUALLY_NON_EMPTY_LAYOUT = 3,
     WEBKIT_NETWORK_ERROR_CANCELLED = 302,
     WEBKIT_POLICY_ERROR_FRAME_LOAD_INTERRUPTED_BY_POLICY_CHANGE = 102
@@ -180,6 +186,7 @@ enum {
     F(void, g_free, (void *)) \
     F(Widget *, webkit_web_view_new, (void)) \
     F(void, webkit_web_view_load_uri, (Widget *, const char *)) \
+    F(void, webkit_web_view_reload_bypass_cache, (Widget *)) \
     F(void, webkit_web_view_stop_loading, (Widget *)) \
     F(UInt, webkit_network_error_quark, (void)) \
     F(UInt, webkit_policy_error_quark, (void)) \
@@ -672,6 +679,8 @@ typedef struct {
     Widget *error_retry;
     Widget *error_compat;
     Widget *menu;
+    Widget *menu_refresh;
+    Widget *menu_refresh_box;
     Widget *battery_badge;
     Widget *battery_label;
     Widget *brightness_panel;
@@ -698,6 +707,7 @@ typedef struct {
     char *diagnostics_marker;
     char *diagnostics_log;
     char *preference_request;
+    char *refresh_retry_uri;
     bool resources_configured;
     ResourceDiagnostics resources;
     bool loaded;
@@ -739,6 +749,7 @@ typedef struct {
     UInt hold_timer;
     Event *touch_press;
     int viewport_width, viewport_height;
+    int menu_extras_y;
     Allocation battery_badge_bounds;
     bool focused;
     bool reader_status_known;
@@ -777,6 +788,30 @@ static bool official_document(App *app)
            is_official_origin(api.webkit_web_view_get_uri(app->view)) &&
            is_official_origin(api.webkit_web_frame_get_uri(
                api.webkit_web_view_get_main_frame(app->view)));
+}
+
+/* The native refresh action uses the actual first-party page, independently
+ * of document readiness and the reader adapter. During an initial provisional
+ * load, WebKit may expose the target URI before the main frame has one. */
+static const char *refresh_target(App *app, bool *reload)
+{
+    if (!app->request_started || app->error_visible) return NULL;
+    const char *uri = api.webkit_web_view_get_uri(app->view);
+    const char *frame_uri = api.webkit_web_frame_get_uri(
+        api.webkit_web_view_get_main_frame(app->view));
+    if (!is_official_origin(uri)) return NULL;
+    *reload = is_official_origin(frame_uri);
+    if (*reload || (!app->committed && !app->loaded &&
+        (!frame_uri || !*frame_uri || !strcasecmp(frame_uri, "about:blank"))))
+        return uri;
+    return NULL;
+}
+
+static void set_refresh_action(App *app)
+{
+    if (!app->menu_refresh) return;
+    bool reload;
+    api.gtk_widget_set_sensitive(app->menu_refresh, refresh_target(app, &reload) != NULL);
 }
 
 #define OFFICIAL_JS_GUARD \
@@ -1275,6 +1310,7 @@ static void set_actions(App *app)
         (!app->original_layout || evaluate_boolean(app, hide_available_script));
     for (size_t i = 0; i < 3; ++i)
         api.gtk_widget_set_sensitive(app->actions[i], available[i]);
+    set_refresh_action(app);
     if (app->menu_open) {
         char label[80];
         snprintf(label, sizeof(label), "menu controls bookshelf=%d contents=%d toolbar=%d",
@@ -1405,36 +1441,51 @@ static void position_battery_badge(App *app, int menu_height, int width, int hei
     log_event(app, message);
 }
 
+static void position_menu_extras(App *app, int menu_height)
+{
+    if (!app->menu_open || app->brightness_open || menu_height <= 0) return;
+    if (app->menu_extras_y != menu_height) {
+        app->menu_extras_y = menu_height;
+        if (app->menu_refresh_box)
+            api.gtk_layout_move(app->layout, app->menu_refresh_box, 0, menu_height);
+    }
+    position_battery_badge(app, menu_height, app->battery_badge_bounds.width,
+                           app->battery_badge_bounds.height);
+}
+
 static void on_menu_size(Widget *widget, Allocation *allocation, void *data)
 {
     (void)widget;
-    App *app = data;
-    position_battery_badge(app, allocation->height, app->battery_badge_bounds.width,
-                           app->battery_badge_bounds.height);
+    position_menu_extras(data, allocation->height);
 }
 
 static void on_battery_badge_size(Widget *widget, Allocation *allocation, void *data)
 {
     (void)widget;
     App *app = data;
-    position_battery_badge(app, app->battery_badge_bounds.y, allocation->width,
+    position_battery_badge(app, app->menu_extras_y, allocation->width,
                            allocation->height);
 }
 
-/* The battery badge occupies only the small corner below the button row.
- * It belongs to the menu, so the reader allocation and button widths stay
- * identical and the badge disappears with the menu. */
+/* The refresh button and battery status occupy opposite sides beneath the
+ * native button row, with the reader exposed between them. */
 static void show_main_menu_widgets(App *app)
 {
     api.gtk_widget_show_all(app->menu);
     raise_widget_window(app->menu);
+    Requisition menu = {0};
+    api.gtk_widget_size_request(app->menu, &menu);
+    position_menu_extras(app, menu.height > 0 ? menu.height : MENU_HEIGHT);
+    if (app->menu_refresh_box) {
+        api.gtk_widget_show_all(app->menu_refresh_box);
+        raise_widget_window(app->menu_refresh_box);
+    }
     if (app->battery_badge) {
         refresh_battery_badge(app);
-        Requisition menu, badge;
-        api.gtk_widget_size_request(app->menu, &menu);
-        api.gtk_widget_size_request(app->battery_badge, &badge);
-        position_battery_badge(app, menu.height, badge.width, badge.height);
         api.gtk_widget_show_all(app->battery_badge);
+        Requisition badge = {0};
+        api.gtk_widget_size_request(app->battery_badge, &badge);
+        position_battery_badge(app, app->menu_extras_y, badge.width, badge.height);
         raise_widget_window(app->battery_badge);
     }
 }
@@ -1461,6 +1512,7 @@ static void hide_menu(App *app)
     app->menu_open = false;
     reset_brightness(app);
     api.gtk_widget_hide(app->menu);
+    if (app->menu_refresh_box) api.gtk_widget_hide(app->menu_refresh_box);
     if (app->battery_badge) api.gtk_widget_hide(app->battery_badge);
     if (app->brightness_panel) api.gtk_widget_hide(app->brightness_panel);
     api.gtk_event_box_set_above_child(app->reader_area, 0);
@@ -1691,6 +1743,49 @@ static Bool on_menu_press(Widget *button, Event *event, void *data)
     return 0; /* GtkButton's own click handling remains active. */
 }
 
+static void reset_document_for_load(App *app)
+{
+    ++app->document_epoch;
+    app->loaded = false;
+    app->reader_status_known = false;
+    app->adapter_status_known = false;
+    app->load_failed = false;
+    app->committed = false;
+    app->adapter_injected = false;
+    clear_hotspot_touch(app);
+    app->hotspot_wanted = false;
+    hide_menu(app);
+    apply_native_entry(app);
+    set_whisper_touch(app, false);
+    suspend_fsr(app);
+    set_actions(app);
+}
+
+static void clear_refresh_retry(App *app)
+{
+    free(app->refresh_retry_uri);
+    app->refresh_retry_uri = NULL;
+}
+
+static void refresh_current_page(App *app)
+{
+    bool reload;
+    const char *uri = refresh_target(app, &reload);
+    char *copy = uri ? strdup(uri) : NULL;
+    if (!copy) {
+        log_event(app, "load refresh-unavailable");
+        set_refresh_action(app);
+        return;
+    }
+    clear_refresh_retry(app);
+    app->refresh_retry_uri = copy;
+    app->load_deadline = api.g_get_monotonic_time() + LOAD_TIMEOUT_US;
+    reset_document_for_load(app);
+    log_event(app, "load user-refresh");
+    if (reload) api.webkit_web_view_reload_bypass_cache(app->view);
+    else api.webkit_web_view_load_uri(app->view, copy);
+}
+
 static void show_load_error(App *app, const char *diagnostic)
 {
     if (app->error_visible) return;
@@ -1732,7 +1827,8 @@ static void start_site_load(App *app)
     api.gtk_widget_show(app->layout);
     apply_native_entry(app);
     api.gtk_widget_grab_focus(app->view);
-    api.webkit_web_view_load_uri(app->view, SITE_URL);
+    api.webkit_web_view_load_uri(app->view,
+        app->refresh_retry_uri ? app->refresh_retry_uri : SITE_URL);
 }
 
 static void on_error_action(Widget *button, void *data)
@@ -1914,6 +2010,7 @@ static void show_brightness(App *app)
         frontlight_async_read(app->frontlight, app->brightness_latest_token);
     render_brightness(app);
     api.gtk_widget_hide(app->menu);
+    if (app->menu_refresh_box) api.gtk_widget_hide(app->menu_refresh_box);
     if (app->battery_badge) api.gtk_widget_hide(app->battery_badge);
     api.gtk_widget_show_all(app->brightness_panel);
     raise_widget_window(app->brightness_panel);
@@ -2086,6 +2183,10 @@ static void on_menu_action(Widget *button, void *data)
         show_brightness(app);
         return;
     }
+    if (app->menu_refresh && button == app->menu_refresh) {
+        refresh_current_page(app);
+        return;
+    }
     hide_menu(app);
     if (button == app->menu_close) {
         log_event(app, "menu collapse clicked");
@@ -2203,12 +2304,22 @@ static Bool on_navigation(Widget *view, void *frame, void *request,
                           void *action, void *decision, void *data)
 {
     (void)view;
-    (void)action;
     App *app = data;
     const char *uri = api.webkit_network_request_get_uri(request);
-    bool allowed = main_frame(app, frame) ? is_https(uri) : is_safe_subresource(uri);
-    if (allowed) api.webkit_web_policy_decision_use(decision);
-    else {
+    bool main = main_frame(app, frame);
+    bool allowed = main ? is_https(uri) : is_safe_subresource(uri);
+    if (allowed) {
+        if (main && app->refresh_retry_uri) {
+            int reason = action ? api.webkit_web_navigation_action_get_reason(action) :
+                                  WEBKIT_NAVIGATION_OTHER;
+            if (app->committed || reason == WEBKIT_NAVIGATION_LINK_CLICKED ||
+                reason == WEBKIT_NAVIGATION_FORM_SUBMITTED ||
+                reason == WEBKIT_NAVIGATION_BACK_FORWARD ||
+                reason == WEBKIT_NAVIGATION_FORM_RESUBMITTED)
+                clear_refresh_retry(app);
+        }
+        api.webkit_web_policy_decision_use(decision);
+    } else {
         count_blocked_resource(app, uri, false);
         api.webkit_web_policy_decision_ignore(decision);
     }
@@ -2222,10 +2333,11 @@ static Bool on_new_window(Widget *view, void *frame, void *request,
     const char *uri = api.webkit_network_request_get_uri(request);
     /* WebKit's LINK_CLICKED reason is 0. No script-opened native windows. */
     char *copy = main_frame(app, frame) && action &&
-                 api.webkit_web_navigation_action_get_reason(action) == 0 &&
+                 api.webkit_web_navigation_action_get_reason(action) == WEBKIT_NAVIGATION_LINK_CLICKED &&
                  is_https(uri) ? strdup(uri) : NULL;
     api.webkit_web_policy_decision_ignore(decision);
     if (copy) {
+        clear_refresh_retry(app);
         api.webkit_web_view_load_uri(view, copy);
         free(copy);
     }
@@ -2278,6 +2390,7 @@ static void accept_ready_document(App *app, bool finished)
     if (!app->loaded) {
         app->loaded = true;
         app->load_deadline = 0;
+        clear_refresh_retry(app);
         log_event(app, "load main-document-ready");
     }
     if (!app->adapter_injected && official_document(app)) {
@@ -2295,22 +2408,9 @@ static void on_load_start(Widget *view, void *frame, void *data)
     App *app = data;
     if (!main_frame(app, frame) || !app->request_started || app->error_visible) return;
     begin_resource_cycle(app);
-    ++app->document_epoch;
-    clear_hotspot_touch(app);
-    app->hotspot_wanted = false;
-    hide_menu(app);
-    apply_native_entry(app);
-    app->loaded = false;
-    app->reader_status_known = false;
-    app->adapter_status_known = false;
-    app->load_failed = false;
-    app->committed = false;
-    app->adapter_injected = false;
+    reset_document_for_load(app);
     if (!app->load_deadline)
         app->load_deadline = api.g_get_monotonic_time() + LOAD_TIMEOUT_US;
-    set_whisper_touch(app, false);
-    suspend_fsr(app);
-    set_actions(app);
 }
 
 static void on_load_commit(Widget *view, void *frame, void *data)
@@ -2319,6 +2419,7 @@ static void on_load_commit(Widget *view, void *frame, void *data)
     App *app = data;
     if (!main_frame(app, frame) || !app->request_started || app->error_visible) return;
     app->committed = true;
+    set_refresh_action(app);
     log_event(app, "load main-document-committed");
     accept_ready_document(app, false);
 }
@@ -2509,8 +2610,9 @@ static void size_reader_layout(App *app, int width, int height)
     api.gtk_widget_set_size_request(app->reader_area, width, height);
     api.gtk_widget_set_size_request(app->hotspot, width, height / 5);
     api.gtk_widget_set_size_request(app->menu, width, MENU_HEIGHT);
-    position_battery_badge(app, app->battery_badge_bounds.y, app->battery_badge_bounds.width,
-                           app->battery_badge_bounds.height);
+    if (app->menu_refresh_box)
+        api.gtk_widget_set_size_request(app->menu_refresh_box, width / 3, REFRESH_HEIGHT);
+    position_menu_extras(app, app->menu_extras_y);
     if (app->brightness_panel) {
         int side_width = width / 5;
         api.gtk_widget_set_size_request(app->brightness_panel, width, BRIGHTNESS_PANEL_HEIGHT);
@@ -2538,13 +2640,16 @@ static bool build_window(App *app)
     app->layout = api.gtk_layout_new(NULL, NULL);
     app->error_panel = api.gtk_vbox_new(0, 12);
     app->menu = api.gtk_event_box_new();
+    app->menu_refresh = api.gtk_button_new_with_label("刷新本页");
+    app->menu_refresh_box = api.gtk_event_box_new();
     app->handle_box = api.gtk_event_box_new();
     app->menu_handle = api.gtk_button_new_with_label("菜单 / 退出");
     app->hotspot = api.gtk_event_box_new();
     app->reader_area = api.gtk_event_box_new();
     Widget *menu_row = api.gtk_hbox_new(1, 0);
     if (!app->window || !app->content_box || !app->layout || !app->error_panel ||
-        !app->menu || !app->handle_box || !app->menu_handle || !app->hotspot ||
+        !app->menu || !app->menu_refresh || !app->menu_refresh_box ||
+        !app->handle_box || !app->menu_handle || !app->hotspot ||
         !app->reader_area || !menu_row) return false;
 
     api.gtk_window_set_title(app->window, APP_TITLE_WT_OFF);
@@ -2590,6 +2695,12 @@ static bool build_window(App *app)
         CONNECT(button, "button-press-event", on_menu_press, app);
         CONNECT(button, "clicked", on_menu_action, app);
     }
+
+    api.gtk_event_box_set_visible_window(app->menu_refresh_box, 1);
+    api.gtk_container_add(app->menu_refresh_box, app->menu_refresh);
+    api.gtk_layout_put(app->layout, app->menu_refresh_box, 0, MENU_HEIGHT);
+    CONNECT(app->menu_refresh, "button-press-event", on_menu_press, app);
+    CONNECT(app->menu_refresh, "clicked", on_menu_action, app);
 
     app->battery_badge = api.gtk_event_box_new();
     app->battery_label = api.gtk_label_new("电量未知");
@@ -2856,6 +2967,7 @@ int main(int argc, char **argv)
     free(app.diagnostics_marker);
     free(app.diagnostics_log);
     free(app.preference_request);
+    clear_refresh_retry(&app);
     if (app.compat_requested) return EXIT_COMPAT_WINDOW;
     return app.failed ? 1 : 0;
 }

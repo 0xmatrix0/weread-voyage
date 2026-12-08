@@ -130,12 +130,18 @@ static bool menu_availability[3];
 static bool toolbar_hidden;
 static const char *toolbar_label;
 static bool action_result = true;
-static int test_widgets[24];
+static int test_widgets[26];
 static bool brightness_sensitive[2];
 static char brightness_markup[128];
 static char battery_markup[96];
 static bool battery_visible;
 static int battery_x, battery_y, battery_moves;
+static bool refresh_visible, refresh_sensitive;
+static int refresh_x, refresh_y;
+static int reloads;
+static int js_evaluations;
+static Widget *reloaded_view;
+static App *refresh_test_app;
 static Requisition menu_requisition = {1080, MENU_HEIGHT};
 static Requisition battery_requisition = {172, 49};
 static int brightness_draws;
@@ -211,6 +217,17 @@ static void load_uri(Widget *view, const char *uri)
     assert(!strcmp(uri, expected_load));
     ++loads;
 }
+static void reload_bypass_cache(Widget *view)
+{
+    ++reloads;
+    reloaded_view = view;
+    if (refresh_test_app) {
+        assert(view == refresh_test_app->view);
+        assert(!refresh_test_app->loaded && !refresh_test_app->committed);
+        assert(!refresh_test_app->menu_open && !refresh_test_app->adapter_injected);
+        assert(!refresh_test_app->whisper_touch_enabled && refresh_test_app->load_deadline);
+    }
+}
 
 static void *get_global_context(void *frame)
 {
@@ -235,6 +252,7 @@ static void *js_evaluate(void *context, void *source, void *this_object,
                          void *url, int line, void **exception)
 {
     (void)context; (void)this_object; (void)url; (void)line; (void)exception;
+    ++js_evaluations;
     if (is_action_script(source)) {
         ++evaluations;
         executed_script = source;
@@ -270,6 +288,7 @@ static void widget_sensitive(Widget *widget, Bool sensitive)
     }
     if (widget == &test_widgets[17]) brightness_sensitive[0] = sensitive;
     if (widget == &test_widgets[18]) brightness_sensitive[1] = sensitive;
+    if (widget == &test_widgets[24]) refresh_sensitive = sensitive;
 }
 static void button_label(Widget *widget, const char *label)
 {
@@ -382,6 +401,10 @@ static void layout_move(Widget *layout, Widget *widget, int x, int y)
         battery_y = y;
         ++battery_moves;
     }
+    if (widget == &test_widgets[25]) {
+        refresh_x = x;
+        refresh_y = y;
+    }
 }
 static void reader_set_above(Widget *widget, Bool above)
 {
@@ -392,11 +415,13 @@ static void widget_hide(Widget *widget)
 {
     hidden_widget = widget;
     if (widget == &test_widgets[22]) battery_visible = false;
+    if (widget == &test_widgets[25]) refresh_visible = false;
 }
 static void widget_show_all(Widget *widget)
 {
     shown_widget = widget;
     if (widget == &test_widgets[22]) battery_visible = true;
+    if (widget == &test_widgets[25]) refresh_visible = true;
 }
 static void widget_focus(Widget *widget)
 {
@@ -456,6 +481,7 @@ static void configure_stubs(void)
     api.webkit_network_request_set_uri = set_request_uri;
     api.webkit_web_navigation_action_get_reason = get_navigation_reason;
     api.webkit_web_view_load_uri = load_uri;
+    api.webkit_web_view_reload_bypass_cache = reload_bypass_cache;
     api.webkit_web_frame_get_global_context = get_global_context;
     api.JSStringCreateWithUTF8CString = js_create;
     api.JSStringRelease = js_release;
@@ -849,6 +875,21 @@ static void test_battery_menu(void)
     battery_requisition = (Requisition){172, 49};
 }
 
+static void setup_refresh_app(App *app)
+{
+    setup_menu_app(app);
+    app->menu_refresh = &test_widgets[24];
+    app->menu_refresh_box = &test_widgets[25];
+    app->battery_badge = &test_widgets[22];
+    app->battery_label = &test_widgets[23];
+    app->error_panel = &test_widgets[3];
+    app->error_retry = &test_widgets[4];
+    app->error_compat = &test_widgets[5];
+    app->adapter_source = "reader adapter";
+    app->options.mapped_input = true;
+    app->options.awake_file = "/";
+}
+
 static void test_native_menu(void)
 {
     App app = {0};
@@ -992,7 +1033,7 @@ static void test_hotspot(void)
 static void test_brightness_panel(void)
 {
     App app = {0};
-    setup_menu_app(&app);
+    setup_refresh_app(&app);
     app.brightness_panel = &test_widgets[14];
     app.menu_brightness = &test_widgets[15];
     app.brightness_back = &test_widgets[16];
@@ -1001,8 +1042,6 @@ static void test_brightness_panel(void)
     app.brightness_exit = &test_widgets[19];
     app.brightness_label = &test_widgets[20];
     app.brightness_track = &test_widgets[21];
-    app.battery_badge = &test_widgets[22];
-    app.battery_label = &test_widgets[23];
     app.loaded = true;
     app.options.mapped_input = true;
     app.options.awake_file = "/";
@@ -1012,10 +1051,10 @@ static void test_brightness_panel(void)
     light_write_result = FRONTLIGHT_OK;
 
     show_menu(&app);
-    assert(battery_visible);
+    assert(battery_visible && refresh_visible);
     on_menu_action(app.menu_brightness, &app);
     assert(app.menu_open && app.brightness_open && shown_widget == app.brightness_panel);
-    assert(!battery_visible);
+    assert(!battery_visible && !refresh_visible);
     assert(reader_above && app.brightness_pending && !app.brightness_known);
     assert(strstr(brightness_markup, "读取中") && app.brightness_display == -1);
     assert(!brightness_sensitive[0] && !brightness_sensitive[1]);
@@ -1071,7 +1110,7 @@ static void test_brightness_panel(void)
     battery_requisition.width = 190;
     on_brightness_action(app.brightness_back, &app);
     assert(app.menu_open && !app.brightness_open && shown_widget == app.battery_badge && reader_above);
-    assert(battery_visible && battery_x == 1080 - 190);
+    assert(battery_visible && refresh_visible && battery_x == 1080 - 190);
     battery_requisition.width = 172;
     assert(light_cancels == 1);
     draws = brightness_draws;
@@ -1227,6 +1266,144 @@ static void test_document_ready_before_finish(void)
     now_us = app.load_deadline;
     assert(poll_signals(&app));
     assert(app.error_visible && !app.load_deadline && evaluations == 2);
+}
+
+static void test_refresh_menu(void)
+{
+    App app = {0};
+    setup_refresh_app(&app);
+    size_count = 0;
+    size_reader_layout(&app, 1077, 1440);
+    assert(size_count == 5);
+    assert(sized_widgets[0] == app.reader_area && sized_widths[0] == 1077);
+    assert(sized_widgets[2] == app.menu && sized_widths[2] == 1077);
+    assert(sized_widgets[3] == app.menu_refresh_box && sized_widths[3] == 359 &&
+           sized_heights[3] == REFRESH_HEIGHT);
+
+    /* Independent allocation callbacks still place both extras if initial
+     * requisition is unavailable. No URI exists until the actual load. */
+    menu_requisition = (Requisition){0, 0};
+    battery_requisition = (Requisition){0, 0};
+    view_uri = frame_uri = "about:blank";
+    reloads = 0;
+    int old_loads = loads;
+    show_menu(&app);
+    assert(refresh_visible && !refresh_sensitive && refresh_x == 0 && refresh_y == MENU_HEIGHT);
+    Allocation menu_size = {0, 0, 1077, 82};
+    Allocation badge_size = {0, 0, 190, 49};
+    on_menu_size(app.menu, &menu_size, &app);
+    on_battery_badge_size(app.battery_badge, &badge_size, &app);
+    assert(refresh_y == 82 && battery_y == 82 && battery_x == 1077 - 190);
+    on_menu_action(app.menu_refresh, &app);
+    assert(app.menu_open && reloads == 0 && loads == old_loads);
+    assert(on_reader_area_press(app.reader_area, NULL, &app));
+    assert(on_reader_area_release(app.reader_area, NULL, &app));
+    assert(!app.menu_open && !refresh_visible && !battery_visible);
+    menu_requisition = (Requisition){1077, 82};
+    battery_requisition = (Requisition){190, 49};
+
+    /* A first-party SPA may have a newer fragment in the WebView URI. */
+    const char book[] = "https://ink.weread.qq.com/book?chapter=4#position";
+    view_uri = book;
+    frame_uri = "https://ink.weread.qq.com/book?chapter=4";
+    app.request_started = app.committed = app.loaded = app.adapter_injected = true;
+    app.whisper_touch_enabled = true;
+    app.document_epoch = 7;
+    show_menu(&app);
+    assert(refresh_visible && refresh_sensitive && battery_visible);
+    int old_evaluations = js_evaluations;
+    int old_aborts = session_aborts;
+    refresh_test_app = &app;
+    on_menu_action(app.menu_refresh, &app);
+    assert(reloaded_view == app.view && reloads == 1 && loads == old_loads);
+    assert(!app.menu_open && !refresh_visible && !battery_visible && !reader_above);
+    assert(!app.loaded && !app.committed && !app.adapter_injected && !app.whisper_touch_enabled);
+    assert(app.document_epoch > 7 && app.load_deadline == now_us + LOAD_TIMEOUT_US);
+    assert(!strcmp(app.refresh_retry_uri, book));
+    assert(js_evaluations == old_evaluations && session_aborts == old_aborts);
+    assert(mapping_gate(&app, true, true, PAGEPRESS_PREFERENCE_ENABLED) ==
+           INPUT_GATE_DOCUMENT_UNVERIFIED);
+    on_load_finish(app.view, &main_frame_value, &app);
+    assert(!app.loaded && app.load_deadline);
+    GError cancelled = {1, WEBKIT_NETWORK_ERROR_CANCELLED, NULL};
+    assert(on_load_error(app.view, &main_frame_value, book, &cancelled, &app));
+    assert(!app.error_visible);
+
+    /* Before body readiness, the fallback menu can refresh the same page. */
+    on_load_start(app.view, &main_frame_value, &app);
+    view_load_status = 1;
+    document_ready = false;
+    on_load_commit(app.view, &main_frame_value, &app);
+    assert(app.committed && !app.loaded && app.load_deadline && app.handle_visible);
+    on_menu_handle(app.menu_handle, &app);
+    assert(refresh_sensitive && refresh_visible);
+    old_evaluations = js_evaluations;
+    ++now_us;
+    on_menu_action(app.menu_refresh, &app);
+    assert(reloads == 2 && app.load_deadline == now_us + LOAD_TIMEOUT_US);
+    assert(js_evaluations == old_evaluations && session_aborts == old_aborts);
+    refresh_test_app = NULL;
+
+    /* A failed refresh retries that exact book using the existing WebView
+     * even if WebKit subsequently reports a blank document. */
+    GError failed = {1, 399, NULL};
+    assert(on_load_error(app.view, &main_frame_value, book, &failed, &app));
+    assert(app.error_visible && !app.load_deadline && !strcmp(app.refresh_retry_uri, book));
+    view_uri = frame_uri = "about:blank";
+    expected_load = book;
+    on_error_action(app.error_retry, &app);
+    assert(!app.error_visible && loads == old_loads + 1 && session_aborts == old_aborts + 1);
+    assert(!app.loaded && !app.committed && app.load_deadline);
+    on_load_finish(app.view, &main_frame_value, &app);
+    assert(!app.loaded && app.refresh_retry_uri);
+    view_uri = frame_uri = book;
+    on_load_start(app.view, &main_frame_value, &app);
+    on_load_commit(app.view, &main_frame_value, &app);
+    document_ready = true;
+    assert(poll_signals(&app));
+    assert(app.loaded && app.adapter_injected && !app.load_deadline && !app.refresh_retry_uri);
+    menu_requisition = (Requisition){1080, MENU_HEIGHT};
+    battery_requisition = (Requisition){172, 49};
+}
+
+static void test_refresh_origins(void)
+{
+    App app = {0};
+    setup_refresh_app(&app);
+    app.request_started = true;
+    const char *invalid[][2] = {
+        {NULL, NULL}, {"about:blank", "about:blank"},
+        {"https://example.org/", "https://example.org/"},
+        {SITE_URL, "https://example.org/"},
+        {"https://ink.weread.qq.com.evil/", SITE_URL},
+        {"http://ink.weread.qq.com/", SITE_URL}
+    };
+    int old_loads = loads, old_reloads = reloads;
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i) {
+        view_uri = invalid[i][0];
+        frame_uri = invalid[i][1];
+        show_menu(&app);
+        assert(!refresh_sensitive);
+        on_menu_action(app.menu_refresh, &app);
+        assert(app.menu_open && !app.refresh_retry_uri && loads == old_loads && reloads == old_reloads);
+        hide_menu(&app);
+    }
+    /* A known provisional first-party target can be restarted even while
+     * the main frame has only its initial blank URI. */
+    view_uri = expected_load = SITE_URL;
+    frame_uri = "about:blank";
+    show_menu(&app);
+    assert(refresh_sensitive);
+    on_menu_action(app.menu_refresh, &app);
+    assert(loads == old_loads + 1 && reloads == old_reloads && !app.menu_open);
+    assert(!strcmp(app.refresh_retry_uri, SITE_URL) && app.load_deadline);
+    /* A later explicit main-frame navigation releases the stale retry URI. */
+    request_uri = "https://ink.weread.qq.com/other-book";
+    navigation_reason = WEBKIT_NAVIGATION_LINK_CLICKED;
+    assert(on_navigation(app.view, &sub_frame_value, NULL, &app, NULL, &app));
+    assert(app.refresh_retry_uri);
+    assert(on_navigation(app.view, &main_frame_value, NULL, &app, NULL, &app));
+    assert(!app.refresh_retry_uri);
 }
 
 static int certman_status;
@@ -1434,6 +1611,8 @@ int main(int argc, char **argv)
     test_brightness_panel();
     test_document_failure();
     test_document_ready_before_finish();
+    test_refresh_menu();
+    test_refresh_origins();
     test_revocation(argv[2], argv[3], argv[4], argv[5]);
     test_files(argv[1]);
     test_options();
